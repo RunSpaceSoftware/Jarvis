@@ -243,6 +243,7 @@ button { cursor: pointer; }
 .two-col { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr); gap: 16px; margin-bottom: 20px; }
 .form-panel { display: flex; flex-direction: column; gap: 0; }
 .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; min-width: 0; }
+.field[hidden] { display: none; }
 .field > span { font-family: var(--mono); font-size: 9px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--dim); }
 .field input, .field textarea, .field select, .search, .memory-add input, .memory-add select {
   width: 100%; border: 1px solid var(--line-soft); border-radius: 9px; background: rgba(2, 7, 11, 0.55);
@@ -292,6 +293,12 @@ button { cursor: pointer; }
 .goal-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .goal-actions .mini { margin: 0; }
 .empty-state { border: 1px dashed var(--line-soft); border-radius: 13px; padding: 32px; text-align: center; color: var(--dim); font-size: 13px; }
+.day-picker { display: flex; gap: 6px; flex-wrap: wrap; }
+.day-picker label { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line-soft); border-radius: 7px; padding: 6px 8px; color: var(--muted); font-family: var(--mono); font-size: 10px; cursor: pointer; }
+.day-picker input { width: auto; accent-color: var(--cyan); }
+.auto-url { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.auto-url code { font-family: var(--mono); font-size: 10px; color: #a8dfe3; overflow-wrap: anywhere; }
+.auto-prompt { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; white-space: pre-wrap; }
 .steps { margin: 0; padding-left: 19px; color: var(--muted); font-size: 12.5px; }
 .steps li { margin-bottom: 11px; padding-left: 3px; }
 .steps li b { display: block; color: var(--text); font-weight: 500; font-family: var(--mono); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; margin-bottom: 2px; }

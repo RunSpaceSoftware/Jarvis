@@ -41,6 +41,15 @@ store.fireReminder(repeat.id);
 assert.ok(store.getReminder(repeat.id).due_at > Date.now(), 'recurring reminder schedules its next run');
 store.deleteReminder(repeat.id);
 
+const autoOut = await executeTool('automation', { action: 'create', kind: 'interval', name: 'Selfcheck automation', prompt: 'Do nothing', everyMinutes: 60 }, ctx);
+assert.ok(autoOut.includes('Automation #'), 'automation tool creates a schedule');
+const auto = store.listAutomations(50).find((a) => a.name === 'Selfcheck automation');
+assert.ok(auto && auto.enabled === 1, 'schedule is stored and enabled');
+assert.ok(auto.next_run > Date.now(), 'schedule has a future next run');
+assert.ok((await executeTool('automation', { action: 'toggle', id: auto.id, enabled: false }, ctx)).includes('paused'), 'automation tool pauses a schedule');
+assert.ok((await executeTool('automation', { action: 'delete', id: auto.id }, ctx)).includes('deleted'), 'automation tool deletes a schedule');
+assert.equal(store.getAutomation(auto.id), null, 'deleted automation is gone');
+
 await executeTool('write_file', { path: '.jarvis-selfcheck.txt', content: 'alpha\nbeta\n' }, ctx);
 assert.ok(fs.existsSync(file), 'write_file creates the file');
 const read = await executeTool('read_file', { path: '.jarvis-selfcheck.txt' }, ctx);
@@ -80,4 +89,4 @@ assert.equal(parseCompletion('data: {"choices":[{"delta":{"content":"A"}}]}\ndat
 loadSkills();
 assert.ok(listSkills().length >= 2, 'skills load from skills/');
 
-console.log('selfcheck ok — memory, goals, reminders, files, shell, skills, integrations');
+console.log('selfcheck ok — memory, goals, reminders, automations, files, shell, skills, integrations');

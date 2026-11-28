@@ -1,6 +1,6 @@
 # JARVIS
 
-A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, timed reminders, MCP servers, and a Telegram bridge. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
+A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, scheduled tasks and inbound webhooks, timed reminders, MCP servers, and a Telegram bridge. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
 
 ```
   http://127.0.0.1:8787
@@ -54,6 +54,17 @@ Ask naturally: **“Remind me in 30 minutes to stretch”** or **“Every day at
 - When one fires, it shows in the HUD, is spoken if **Spoken replies** is on, and is sent to Telegram if the bridge is connected.
 - They are notifications, not model turns: they do not consume tokens or start work. Use a mission when you want Jarvis to do something.
 
+### Schedules and webhooks
+
+Use **Automation** to run a prompt at an interval, at a local time, on chosen weekdays, once, or when an external service POSTs to a secret URL. Schedules run even when Autopilot is off; they are explicit tasks, not mission wake-ups.
+
+- Ask in chat ("every weekday at 8, summarize my calendar") or create one in **Automation**.
+- Runs are serialized with chat and missions, so they never overlap. A missed run fires once when the server starts again, then resumes its normal cadence.
+- Each run has normal tools, memory and sandbox access. The result appears in chat and is sent to Telegram when the bridge is connected.
+- **Once** tasks disable themselves after firing; pause, resume and delete any task from its card.
+- **Webhook** tasks get a secret URL like `/hook/<48 hex chars>`. POST JSON or plain text (max 64 KB) to it; the body is passed to the model as untrusted data inside a fenced block. Anyone with the URL can trigger work, so treat it as a password. The endpoint is intentionally outside the console login, but the normal Host allowlist still applies.
+- The server binds `127.0.0.1` by default. To receive webhooks from the internet, put it behind a tunnel or reverse proxy and add that hostname to `server.allowedHosts`; do not expose it without HTTPS and your own access control.
+
 ## 4. Telegram bridge
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
@@ -97,6 +108,7 @@ Speech recognition uses the browser’s Web Speech API — use Chrome or Edge an
 | `remember` / `recall` | Long-term memory |
 | `goal_create` / `goal_list` / `goal_update` | Missions |
 | `remind` / `reminder_list` / `reminder_cancel` | Timed and recurring reminders |
+| `automation` | Create, list, pause/resume or delete schedules and webhooks |
 | `list_skills` / `use_skill` | Load a skill's full instructions |
 | `browser` | Open a real Chrome/Edge window, snapshot, click, type, screenshot |
 | `google` | Gmail list/read/send and Google Calendar list/create |
@@ -253,7 +265,8 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 
 ```
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
-          store.mjs (SQLite), telegram.mjs, skills.mjs, config.mjs, selfcheck.mjs,
+          automations.mjs (schedules/webhooks), store.mjs (SQLite), telegram.mjs,
+          skills.mjs, config.mjs, selfcheck.mjs,
           browser.mjs, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
           github.mjs, git.mjs, http.mjs
 web/      index.html, style.css, app.js (no build step)

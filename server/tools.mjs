@@ -13,6 +13,7 @@ import { seeImage } from './vision.mjs';
 import { githubTool } from './github.mjs';
 import { gitTool } from './git.mjs';
 import { httpTool } from './http.mjs';
+import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
 
 const MAX_OUT = 20000;
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'secrets', '.diag', 'dist', 'build', '__pycache__', '.venv']);
@@ -248,6 +249,7 @@ function resolveExecutable(token, env) {
 }
 
 function runShell(argv, timeoutSec, signal, cfg) {
+  if (signal?.aborted) return Promise.resolve({ code: null, aborted: true, stdout: '', stderr: '' });
   const isWin = process.platform === 'win32';
   const ws = ensureWorkspace(cfg);
   const env = safeEnv();
@@ -322,6 +324,7 @@ export const TOOL_DEFS = [
   { type: 'function', function: { name: 'remind', description: 'Set a timed reminder. Use at (ISO 8601 with offset) or inMinutes. repeatSec makes it recur at a fixed interval (no weekday/calendar rules). Reminders notify the HUD, voice, and Telegram; they do not start a model turn.', parameters: { type: 'object', properties: { text: { type: 'string', description: 'What to remind the user about' }, at: { type: 'string', description: 'When, as ISO 8601 with offset, or epoch milliseconds' }, inMinutes: { type: 'number', description: 'Alternative to at: minutes from now' }, repeatSec: { type: 'number', description: 'Optional repeat interval in seconds (min 60; 86400 = daily)' } }, required: ['text'] } } },
   { type: 'function', function: { name: 'reminder_list', description: 'List pending reminders with their due times and repeat intervals.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'reminder_cancel', description: 'Cancel a pending reminder by id.', parameters: { type: 'object', properties: { id: { type: 'number' } }, required: ['id'] } } },
+  { type: 'function', function: { name: 'automation', description: 'Create and manage scheduled tasks and webhooks. Schedules run a prompt autonomously at an interval or local time and report the result; webhooks run a prompt when an external service POSTs to their secret URL. Actions: create, list, toggle, delete.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['create', 'list', 'toggle', 'delete'] }, id: { type: 'number', description: 'Automation id for toggle/delete' }, name: { type: 'string', description: 'Short name' }, prompt: { type: 'string', description: 'Task for Jarvis to do when triggered' }, kind: { type: 'string', enum: ['interval', 'daily', 'weekly', 'once', 'webhook'] }, everyMinutes: { type: 'number', description: 'For interval: minutes between runs' }, time: { type: 'string', description: 'For daily/weekly: local time HH:MM' }, weekdays: { type: 'array', items: { type: 'number' }, description: 'For weekly: 1=Monday … 7=Sunday' }, at: { type: 'string', description: 'For once: ISO date-time with offset, or epoch milliseconds' }, enabled: { type: 'boolean', description: 'For toggle' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'list_skills', description: 'List installed skills and their descriptions.', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'use_skill', description: 'Load the full instructions of a skill before doing the matching kind of work.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } } },
   { type: 'function', function: { name: 'browser', description: 'Control a real Chrome/Edge window. Actions: open, snapshot, click, type, screenshot, close. Always snapshot after opening; click/type use refs from the latest snapshot.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['open', 'snapshot', 'click', 'type', 'screenshot', 'close'] }, url: { type: 'string', description: 'For open: full http(s) URL' }, ref: { type: 'string', description: 'Element ref from the latest snapshot' }, text: { type: 'string', description: 'For type' }, submit: { type: 'boolean', description: 'For type: submit the form or press Enter' } }, required: ['action'] } } },
@@ -346,6 +349,7 @@ async function gate(ctx, tool, summary) {
 
 export async function executeTool(name, args, ctx) {
   const cfg = ctx.cfg;
+  if (ctx.signal?.aborted) return 'ERROR: Stopped.';
   try {
     if (ctx.mcp?.has(name)) {
       const out = await ctx.mcp.call(name, args || {});
@@ -520,6 +524,47 @@ export async function executeTool(name, args, ctx) {
         if (!store.cancelReminder(id)) throw new Error('Pending reminder not found: ' + id);
         ctx.emit?.('reminder', { action: 'cancelled', id, text: 'Reminder #' + id + ' cancelled' });
         return 'Reminder #' + id + ' cancelled.';
+      }
+      case 'automation': {
+        const action = String(args?.action || '').trim();
+        if (action === 'list') {
+          const rows = store.listAutomations(100);
+          if (!rows.length) return 'No automations yet.';
+          return rows.map((a) => '#' + a.id + ' [' + (a.enabled ? 'on' : 'paused') + '] ' + a.kind + ' · ' + a.name + ' · ' + describeAutomation(a) +
+            (a.kind === 'webhook' ? ' · /hook/' + a.token : '') +
+            (a.last_status ? ' · last: ' + a.last_status : '')).join('\n');
+        }
+        if (action === 'delete') {
+          const id = Number(args?.id);
+          if (!Number.isInteger(id) || id <= 0) throw new Error('id is required');
+          if (!store.deleteAutomation(id)) throw new Error('Automation not found: ' + id);
+          ctx.emit?.('automation', { action: 'deleted', id });
+          ctx.scheduleWake?.();
+          return 'Automation #' + id + ' deleted.';
+        }
+        if (action === 'toggle') {
+          const id = Number(args?.id);
+          if (!Number.isInteger(id) || id <= 0) throw new Error('id is required');
+          if (typeof args?.enabled !== 'boolean') throw new Error('enabled must be true or false');
+          const a = store.updateAutomation(id, { enabled: args.enabled ? 1 : 0 });
+          if (!a) throw new Error('Automation not found: ' + id);
+          ctx.emit?.('automation', { action: a.enabled ? 'enabled' : 'paused', automation: a });
+          ctx.scheduleWake?.();
+          return 'Automation #' + id + ' ' + (a.enabled ? 'enabled' : 'paused') + '.';
+        }
+        if (action !== 'create') throw new Error('action must be create, list, toggle or delete');
+        const name = String(args?.name || '').trim().slice(0, 120);
+        const prompt = String(args?.prompt || '').trim();
+        if (!name) throw new Error('name is required');
+        if (!prompt) throw new Error('prompt is required');
+        if (prompt.length > 8000) throw new Error('prompt is too long (max 8000 chars)');
+        const spec = normaliseAutomationInput(args?.kind, args);
+        const token = spec.kind === 'webhook' ? newWebhookToken() : '';
+        const auto = store.createAutomation({ name, prompt, ...spec, token });
+        ctx.emit?.('automation', { action: 'created', automation: auto });
+        ctx.scheduleWake?.();
+        return 'Automation #' + auto.id + ' created: ' + auto.kind + ' · ' + name + ' · ' + describeAutomation(auto) +
+          (auto.kind === 'webhook' ? '\nWebhook path: /hook/' + auto.token + ' (open the Automation view for a copyable URL; expose it through a tunnel if the sender is remote)' : '');
       }
       case 'list_skills': {
         const skills = listSkills();

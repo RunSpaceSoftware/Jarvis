@@ -11,6 +11,7 @@ import { listSkills, loadSkills, getSkill } from './skills.mjs';
 import { allowedCommands } from './tools.mjs';
 import { listApprovals, resolveApproval, answerQuestion } from './approvals.mjs';
 import { loadToken, allowedHostSet, originProblem, tokenOk, linkTokenOk, sessionCookie } from './auth.mjs';
+import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const TTS_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'edge-tts-stream.py');
@@ -90,16 +91,50 @@ function synthesizeSpeech(text, voice) {
   });
 }
 
-async function readJson(req) {
+async function readRaw(req, max = 4_000_000) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 4_000_000) throw new Error('Request body too large');
+    if (size > max) throw new Error('Request body too large');
     chunks.push(chunk);
   }
-  if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJson(req) {
+  const raw = await readRaw(req);
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+function automationOut(a) {
+  return a ? { ...a, description: describeAutomation(a), webhookPath: a.kind === 'webhook' ? '/hook/' + a.token : '' } : null;
+}
+
+async function handleWebhook(req, res, url) {
+  if ((req.method || 'GET') !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return sendJson(res, 405, { ok: false, error: 'Use POST' });
+  }
+  const token = url.pathname.slice('/hook/'.length);
+  if (!/^[a-f0-9]{48}$/.test(token)) return sendJson(res, 404, { ok: false, error: 'Not found' });
+  const hook = store.getWebhookByToken(token);
+  if (!hook || !hook.enabled) return sendJson(res, 404, { ok: false, error: 'Not found' });
+  let raw;
+  try { raw = await readRaw(req, 64 * 1024); }
+  catch { return sendJson(res, 413, { ok: false, error: 'Payload too large (max 64 KB)' }); }
+  let payload = null;
+  if (raw.trim()) {
+    if (/application\/json/i.test(String(req.headers['content-type'] || ''))) {
+      try { payload = JSON.parse(raw); }
+      catch { return sendJson(res, 400, { ok: false, error: 'Invalid JSON payload' }); }
+    } else {
+      payload = raw;
+    }
+  }
+  agent.triggerWebhook(hook, payload);
+  return sendJson(res, 202, { ok: true, id: hook.id });
 }
 
 function sanitiseSafety(raw) {
@@ -298,6 +333,52 @@ async function api(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  if (url.pathname === '/api/automations' && method === 'GET') {
+    return sendJson(res, 200, { ok: true, automations: store.listAutomations(100).map(automationOut) });
+  }
+  if (url.pathname === '/api/automations' && method === 'POST') {
+    const body = await readJson(req);
+    const name = String(body.name || '').trim().slice(0, 120);
+    const prompt = String(body.prompt || '').trim();
+    if (!name) return sendJson(res, 400, { ok: false, error: 'name is required' });
+    if (!prompt) return sendJson(res, 400, { ok: false, error: 'prompt is required' });
+    if (prompt.length > 8000) return sendJson(res, 400, { ok: false, error: 'prompt is too long (max 8000 chars)' });
+    let spec;
+    try { spec = normaliseAutomationInput(body.kind, body); }
+    catch (err) { return sendJson(res, 400, { ok: false, error: err.message }); }
+    const token = spec.kind === 'webhook' ? newWebhookToken() : '';
+    const auto = store.createAutomation({ name, prompt, ...spec, token });
+    const out = automationOut(auto);
+    store.addEvent('automation', 'Created ' + out.kind + ' #' + out.id + ': ' + out.name);
+    agent.emit('automation', { action: 'created', automation: out });
+    agent.emit('state', agent.snapshot());
+    agent.scheduleWake();
+    return sendJson(res, 200, { ok: true, automation: out });
+  }
+  if (parts[0] === 'api' && parts[1] === 'automations' && parts[2] && method === 'PATCH') {
+    const id = Number(parts[2]);
+    const body = await readJson(req);
+    if (typeof body.enabled !== 'boolean') return sendJson(res, 400, { ok: false, error: 'enabled must be true or false' });
+    const auto = store.updateAutomation(id, { enabled: body.enabled ? 1 : 0 });
+    if (!auto) return sendJson(res, 404, { ok: false, error: 'Automation not found' });
+    const out = automationOut(auto);
+    store.addEvent('automation', (out.enabled ? 'Enabled ' : 'Paused ') + '#' + out.id + ': ' + out.name);
+    agent.emit('automation', { action: out.enabled ? 'enabled' : 'paused', automation: out });
+    agent.emit('state', agent.snapshot());
+    agent.scheduleWake();
+    if (out.enabled) agent.pump().catch((e) => agent.emit('log', { level: 'error', text: e.message }));
+    return sendJson(res, 200, { ok: true, automation: out });
+  }
+  if (parts[0] === 'api' && parts[1] === 'automations' && parts[2] && method === 'DELETE') {
+    const id = Number(parts[2]);
+    if (!store.deleteAutomation(id)) return sendJson(res, 404, { ok: false, error: 'Automation not found' });
+    store.addEvent('automation', 'Deleted #' + id);
+    agent.emit('automation', { action: 'deleted', id });
+    agent.emit('state', agent.snapshot());
+    agent.scheduleWake();
+    return sendJson(res, 200, { ok: true });
+  }
+
   if (url.pathname === '/api/memories' && method === 'GET') {
     const q = url.searchParams.get('q');
     return sendJson(res, 200, { ok: true, memories: q ? store.searchMemories(q, 50) : store.listMemories(200) });
@@ -486,6 +567,7 @@ const server = http.createServer(async (req, res) => {
   try {
     const problem = originProblem(req, url, allowedHostSet(cfg, Number(cfg.server.port) || 8787));
     if (problem) return sendJson(res, problem.status, { ok: false, error: problem.error });
+    if (url.pathname.startsWith('/hook/')) return await handleWebhook(req, res, url);
     if (url.pathname !== '/api/health') {
       const link = url.searchParams.get('token');
       if (!url.pathname.startsWith('/api/') && link !== null) {

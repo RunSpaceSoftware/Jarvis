@@ -6,6 +6,7 @@ const state = {
   approvals: [],
   agent: { mode: 'idle', goals: [], mcp: [], skills: [], telegram: { state: 'off' }, uptime: 0 },
   goals: [],
+  automations: [],
   memories: [],
   skills: [],
   mcp: [],
@@ -34,6 +35,7 @@ const state = {
 const VIEW_META = {
   chat: ['Command', 'LOCAL COMMAND INTELLIGENCE'],
   missions: ['Missions', 'AUTONOMOUS GOALS'],
+  automation: ['Automation', 'SCHEDULES & WEBHOOKS'],
   memory: ['Memory', 'LONG-TERM CONTEXT'],
   skills: ['Skills', 'PROCEDURAL KNOWLEDGE'],
   mcp: ['MCP Servers', 'EXTERNAL TOOLS'],
@@ -108,6 +110,7 @@ async function loadBootstrap() {
   state.config = data.config;
   state.agent = data.state;
   state.goals = data.state.goals || [];
+  state.automations = data.state.automations || [];
   state.memories = data.memories || [];
   state.skills = data.state.skills || [];
   state.mcp = data.state.mcp || [];
@@ -322,6 +325,7 @@ function renderHud() {
 function renderAll() {
   renderHud();
   renderGoals();
+  renderAutomations();
   renderReminders();
   renderMemories();
   renderSkills();
@@ -335,12 +339,14 @@ function handleEvent(event) {
     case 'state': {
       state.agent = event;
       state.goals = event.goals || state.goals;
+      state.automations = event.automations || state.automations;
       state.skills = event.skills || state.skills;
       state.mcp = event.mcp || state.mcp;
       state.approvals = event.approvals || [];
       renderApprovals();
       renderHud();
       if (state.view === 'missions') { renderGoals(); renderReminders(); }
+      if (state.view === 'automation') renderAutomations();
       if (state.view === 'mcp') renderMcp();
       if (state.view === 'skills') renderSkills();
       break;
@@ -393,6 +399,15 @@ function handleEvent(event) {
       renderReminders();
       break;
     }
+    case 'automation':
+      if (event.action === 'deleted') {
+        state.automations = state.automations.filter((a) => a.id !== event.id);
+        state.agent.automations = state.automations;
+      } else if (event.automation) {
+        putAutomation(event.automation);
+      }
+      if (state.view === 'automation') renderAutomations();
+      break;
     case 'goal':
       if (event.id) {
         const idx = state.goals.findIndex((g) => g.id === event.id);
@@ -598,6 +613,131 @@ function renderReminders() {
       '</div>'
     ].join('');
   }).join('');
+}
+
+function automationSchedule(a) {
+  if (a.kind === 'webhook') return 'on POST';
+  if (a.kind === 'once') return a.enabled ? 'once · ' + new Date(a.next_run || 0).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'once · fired';
+  if (a.kind === 'interval') return repeatEvery(a.every_sec || 0);
+  if (a.kind === 'daily') return 'daily at ' + a.at_time;
+  const names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const days = String(a.weekdays || '').split(',').map(Number).filter(Boolean);
+  return days.map((d) => names[d - 1]).filter(Boolean).join(', ') + ' at ' + a.at_time;
+}
+
+function putAutomation(a) {
+  if (!a?.id) return;
+  const idx = state.automations.findIndex((row) => row.id === a.id);
+  if (idx >= 0) state.automations[idx] = a; else state.automations.unshift(a);
+  state.agent.automations = state.automations;
+}
+
+function renderAutomations() {
+  const el = $('#automationList');
+  if (!el) return;
+  const rows = state.automations || [];
+  if (!rows.length) {
+    el.innerHTML = '<div class="empty-state">No schedules or webhooks yet. Create one above, or ask Jarvis in chat.</div>';
+    return;
+  }
+  el.innerHTML = rows.map((a) => {
+    const on = Boolean(a.enabled);
+    const when = !on ? 'paused' : a.kind === 'webhook' ? 'on POST' : 'next ' + whenIn(a.next_run);
+    const last = a.last_run ? new Date(a.last_run).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'never';
+    const url = a.kind === 'webhook' ? location.origin + (a.webhookPath || '/hook/' + a.token) : '';
+    return [
+      '<div class="goal" data-id="' + a.id + '">',
+      '  <div>',
+      '    <div class="goal-title"><span class="goal-id">#' + a.id + '</span><h3>' + escapeHtml(a.name) + '</h3><span class="tag ' + (on ? '' : 'warn') + '">' + (on ? 'ON' : 'PAUSED') + '</span><span class="tag">' + escapeHtml(a.kind) + '</span></div>',
+      '    <p class="goal-detail">' + escapeHtml(automationSchedule(a)) + ' · last ' + last + (a.last_status ? ' · ' + escapeHtml(a.last_status) : '') + '</p>',
+      a.prompt ? '    <p class="auto-prompt">' + escapeHtml(String(a.prompt).slice(0, 260)) + '</p>' : '',
+      url ? '    <div class="auto-url"><code>' + escapeHtml(url) + '</code><button class="mini" data-copy-url="' + escapeHtml(url) + '">copy</button></div>' : '',
+      '  </div>',
+      '  <div class="goal-actions">',
+      '    <span class="goal-meta">' + when + '</span>',
+      '    <button class="mini" data-auto-toggle="' + a.id + '">' + (on ? 'pause' : 'resume') + '</button>',
+      '    <button class="mini" data-auto-delete="' + a.id + '">delete</button>',
+      '  </div>',
+      '</div>'
+    ].filter(Boolean).join('');
+  }).join('');
+}
+
+function syncAutomationFields() {
+  const kind = $('#autoKind')?.value;
+  if (!kind) return;
+  $('#autoEveryRow').hidden = kind !== 'interval';
+  $('#autoClockRow').hidden = kind !== 'daily' && kind !== 'weekly';
+  $('#autoDaysRow').hidden = kind !== 'weekly';
+  $('#autoOnceRow').hidden = kind !== 'once';
+}
+
+async function refreshAutomations() {
+  const data = await api('/api/automations');
+  state.automations = data.automations || [];
+  state.agent.automations = state.automations;
+  renderAutomations();
+}
+
+async function createAutomation() {
+  const name = $('#autoName').value.trim();
+  const prompt = $('#autoPrompt').value.trim();
+  const kind = $('#autoKind').value;
+  if (!name) return toast('Give the automation a name', true);
+  if (!prompt) return toast('Describe the task', true);
+  const body = { name, prompt, kind };
+  if (kind === 'interval') {
+    body.everyMinutes = Number($('#autoEvery').value);
+  } else if (kind === 'daily' || kind === 'weekly') {
+    body.time = $('#autoTime').value;
+    if (kind === 'weekly') {
+      body.weekdays = $$('#autoDaysRow input:checked').map((el) => Number(el.value));
+      if (!body.weekdays.length) return toast('Choose at least one day', true);
+    }
+  } else if (kind === 'once') {
+    const value = $('#autoOnce').value;
+    if (!value) return toast('Choose a date and time', true);
+    const at = new Date(value);
+    if (Number.isNaN(at.getTime())) return toast('That date is not valid', true);
+    body.at = at.toISOString();
+  }
+  const btn = $('#autoCreate');
+  btn.disabled = true;
+  try {
+    const data = await api('/api/automations', { method: 'POST', body });
+    putAutomation(data.automation);
+    renderAutomations();
+    $('#autoName').value = '';
+    $('#autoPrompt').value = '';
+    $('#autoOnce').value = '';
+    toast(kind === 'webhook' ? 'Webhook created — copy its URL from the list' : 'Automation created');
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function automationAction(action, id) {
+  const a = state.automations.find((row) => row.id === id);
+  if (!a) return;
+  try {
+    if (action === 'delete') {
+      if (!window.confirm('Delete automation #' + id + '?')) return;
+      await api('/api/automations/' + id, { method: 'DELETE' });
+      state.automations = state.automations.filter((row) => row.id !== id);
+      state.agent.automations = state.automations;
+      renderAutomations();
+      toast('Automation deleted');
+      return;
+    }
+    const data = await api('/api/automations/' + id, { method: 'PATCH', body: { enabled: !a.enabled } });
+    putAutomation(data.automation);
+    renderAutomations();
+    toast(data.automation.enabled ? 'Automation resumed' : 'Automation paused');
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 function renderMemories() {
@@ -1146,6 +1286,10 @@ function setView(view) {
   if (view === 'missions') {
     api('/api/goals').then((data) => { state.goals = data.goals || state.goals; renderGoals(); }).catch(() => {});
   }
+  if (view === 'automation') {
+    syncAutomationFields();
+    refreshAutomations().catch((err) => toast(err.message, true));
+  }
   if (view === 'memory') refreshMemories().catch((err) => toast(err.message, true));
   if (view === 'skills') {
     api('/api/skills').then((data) => { state.skills = data.skills || []; renderSkills(); }).catch(() => {});
@@ -1380,6 +1524,21 @@ function bindEvents() {
       toast('Reminder cancelled');
     } catch (err) { toast(err.message, true); }
   });
+  $('#autoKind').addEventListener('change', syncAutomationFields);
+  $('#autoCreate').addEventListener('click', createAutomation);
+  $('#refreshAutomations').addEventListener('click', () => refreshAutomations().catch((err) => toast(err.message, true)));
+  $('#automationList').addEventListener('click', async (e) => {
+    const copy = e.target.closest('[data-copy-url]');
+    if (copy) {
+      try { await navigator.clipboard.writeText(copy.dataset.copyUrl); toast('Webhook URL copied'); }
+      catch { toast('Could not copy — select the URL manually', true); }
+      return;
+    }
+    const toggle = e.target.closest('[data-auto-toggle]');
+    if (toggle) return automationAction('toggle', Number(toggle.dataset.autoToggle));
+    const del = e.target.closest('[data-auto-delete]');
+    if (del) return automationAction('delete', Number(del.dataset.autoDelete));
+  });
   $('#memoryAdd').addEventListener('click', addMemory);
   $('#memorySearch').addEventListener('input', renderMemories);
   $('#refreshMemory').addEventListener('click', () => refreshMemories().catch((err) => toast(err.message, true)));
@@ -1413,6 +1572,7 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  syncAutomationFields();
   initVoice();
   try {
     await loadBootstrap();

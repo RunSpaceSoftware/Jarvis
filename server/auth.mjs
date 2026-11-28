@@ -29,12 +29,17 @@ function same(a, b) {
 }
 
 export function allowedHostSet(cfg, port) {
-  const names = new Set(['127.0.0.1', 'localhost', '[::1]']);
-  const bind = String(cfg.server?.host || '');
-  if (bind && !['0.0.0.0', '::'].includes(bind)) names.add(bind.includes(':') ? '[' + bind.replace(/^\[|\]$/g, '') + ']' : bind.toLowerCase());
-  for (const extra of cfg.server?.allowedHosts || []) names.add(String(extra).toLowerCase());
   const out = new Set();
-  for (const n of names) out.add(n + ':' + port);
+  const add = (name) => {
+    const n = String(name || '').trim().toLowerCase();
+    if (!n) return;
+    out.add(n);
+    if (!/:\d+$/.test(n)) out.add(n + ':' + port);
+  };
+  for (const local of ['127.0.0.1', 'localhost', '[::1]']) add(local);
+  const bind = String(cfg.server?.host || '');
+  if (bind && !['0.0.0.0', '::'].includes(bind)) add(bind.includes(':') ? '[' + bind.replace(/^\[|\]$/g, '') + ']' : bind.toLowerCase());
+  for (const extra of cfg.server?.allowedHosts || []) add(extra);
   return out;
 }
 
