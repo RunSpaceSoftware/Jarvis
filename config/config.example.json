@@ -33,6 +33,8 @@
     "workspace": "workspace",
     "allowShell": true,
     "allowedCommands": [],
-    "blockSecrets": true
+    "blockSecrets": true,
+    "requireApproval": true,
+    "approveShell": true
   }
 }

@@ -433,8 +433,15 @@ function handleEvent(event) {
       break;
     case 'approval': {
       if (event.action === 'requested') {
-        if (!state.approvals.some((a) => a.id === event.id)) state.approvals.push({ id: event.id, tool: event.tool, summary: event.summary, expiresAt: event.expiresAt });
-        toast('Approval needed: ' + event.tool);
+        if (!state.approvals.some((a) => a.id === event.id)) state.approvals.push({
+          id: event.id,
+          kind: event.kind || 'approval',
+          tool: event.tool,
+          summary: event.summary,
+          options: event.options || [],
+          expiresAt: event.expiresAt
+        });
+        toast((event.kind === 'question' ? 'Jarvis has a question' : 'Approval needed') + (event.tool ? ': ' + event.tool : ''));
       } else {
         state.approvals = state.approvals.filter((a) => a.id !== event.id);
       }
@@ -449,23 +456,74 @@ function renderApprovals() {
   if (!el) return;
   const list = state.approvals || [];
   el.hidden = !list.length;
-  el.innerHTML = list.map((a) => [
-    '<div class="approval" data-id="' + Number(a.id) + '">',
-    '<div class="approval-head"><b>Approval needed</b><span>' + escapeHtml(a.tool) + '</span></div>',
-    '<pre class="approval-body">' + escapeHtml(a.summary) + '</pre>',
-    '<div class="btn-row"><button class="btn primary" data-approval="approve">Approve</button><button class="btn danger" data-approval="deny">Deny</button></div>',
-    '</div>'
-  ].join('')).join('');
+  el.innerHTML = list.map((a) => {
+    const id = Number(a.id);
+    const question = a.kind === 'question';
+    const options = Array.isArray(a.options) ? a.options : [];
+    const actions = question
+      ? [
+          options.length ? '<div class="approval-options">' + options.map((option, index) => '<button class="btn" type="button" data-answer-option="' + index + '">' + escapeHtml(option) + '</button>').join('') + '</div>' : '',
+          '<div class="answer-row"><input class="answer-input" data-answer-input maxlength="2000" placeholder="Type your answer..." autocomplete="off"><button class="btn primary" type="button" data-answer-submit>Send</button></div>'
+        ].join('')
+      : '<div class="btn-row"><button class="btn primary" type="button" data-approval="approve">Approve</button><button class="btn danger" type="button" data-approval="deny">Deny</button></div>';
+    return [
+      '<div class="approval" data-id="' + id + '">',
+      '<div class="approval-head"><b>' + (question ? 'Jarvis asks' : 'Approval needed') + '</b><span>' + escapeHtml(question ? '#' + id : a.tool) + '</span></div>',
+      '<div class="approval-body">' + escapeHtml(a.summary) + '</div>',
+      actions,
+      '</div>'
+    ].join('');
+  }).join('');
+}
+
+async function answerRequest(id, answer) {
+  try {
+    await api('/api/approvals/' + id + '/answer', { method: 'POST', body: { answer } });
+    return true;
+  } catch (err) {
+    toast(err.message, true);
+    return false;
+  }
 }
 
 document.addEventListener('click', async (e) => {
   const btn = e.target.closest?.('[data-approval]');
-  if (!btn) return;
-  const id = Number(btn.closest('.approval')?.dataset.id);
-  if (!id) return;
-  btn.disabled = true;
-  try { await api('/api/approvals/' + id + '/' + btn.dataset.approval, { method: 'POST' }); }
-  catch (err) { toast(err.message, true); }
+  if (btn) {
+    const id = Number(btn.closest('.approval')?.dataset.id);
+    if (!id) return;
+    btn.disabled = true;
+    try { await api('/api/approvals/' + id + '/' + btn.dataset.approval, { method: 'POST' }); }
+    catch (err) { btn.disabled = false; toast(err.message, true); }
+    return;
+  }
+  const option = e.target.closest?.('[data-answer-option]');
+  if (option) {
+    const card = option.closest('.approval');
+    const id = Number(card?.dataset.id);
+    const request = state.approvals.find((a) => Number(a.id) === id);
+    const answer = request?.options?.[Number(option.dataset.answerOption)];
+    if (!id || typeof answer !== 'string') return;
+    option.disabled = true;
+    if (!(await answerRequest(id, answer))) option.disabled = false;
+    return;
+  }
+  const submit = e.target.closest?.('[data-answer-submit]');
+  if (submit) {
+    const card = submit.closest('.approval');
+    const id = Number(card?.dataset.id);
+    const input = card?.querySelector('[data-answer-input]');
+    const answer = String(input?.value || '').trim();
+    if (!id) return;
+    if (!answer) { toast('Type an answer first', true); input?.focus(); return; }
+    submit.disabled = true;
+    if (!(await answerRequest(id, answer))) submit.disabled = false;
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || !e.target.matches?.('[data-answer-input]')) return;
+  e.preventDefault();
+  e.target.closest('.approval')?.querySelector('[data-answer-submit]')?.click();
 });
 
 function connectEvents() {
@@ -632,6 +690,8 @@ function hydrateSettings() {
   val('#cfgWakeWord', c.voice.wakeWord);
   $('#cfgAutopilot').checked = Boolean(c.agent.autopilot);
   $('#cfgShell').checked = Boolean(c.safety.allowShell);
+  $('#cfgApproveShell').checked = Boolean(c.safety.approveShell);
+  $('#cfgRequireApproval').checked = Boolean(c.safety.requireApproval);
   $('#cfgTgEnabled').checked = Boolean(c.telegram.enabled);
   $('#cfgTgVoice').checked = Boolean(c.telegram.voiceReplies);
   $('#cfgAutoSpeak').checked = Boolean(c.voice.autoSpeak);
@@ -683,6 +743,8 @@ async function saveSettings() {
     safety: {
       workspace,
       allowShell: $('#cfgShell').checked,
+      approveShell: $('#cfgApproveShell').checked,
+      requireApproval: $('#cfgRequireApproval').checked,
       allowedCommands: $('#cfgAllowed').value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean)
     }
   };

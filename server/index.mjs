@@ -9,7 +9,7 @@ import { Agent, bus } from './agent.mjs';
 import { Telegram } from './telegram.mjs';
 import { listSkills, loadSkills, getSkill } from './skills.mjs';
 import { allowedCommands } from './tools.mjs';
-import { listApprovals, resolveApproval } from './approvals.mjs';
+import { listApprovals, resolveApproval, answerQuestion } from './approvals.mjs';
 import { loadToken, allowedHostSet, originProblem, tokenOk, linkTokenOk, sessionCookie } from './auth.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
@@ -428,6 +428,13 @@ async function api(req, res, url) {
   if (parts[0] === 'api' && parts[1] === 'approvals' && parts[2] && (parts[3] === 'approve' || parts[3] === 'deny') && method === 'POST') {
     const found = resolveApproval(Number(parts[2]), parts[3] === 'approve', 'interface');
     return found ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { ok: false, error: 'No pending approval with that id' });
+  }
+  if (parts[0] === 'api' && parts[1] === 'approvals' && parts[2] && parts[3] === 'answer' && method === 'POST') {
+    const body = await readJson(req);
+    const answer = String(body.answer ?? '').replace(/\0/g, '').trim().slice(0, 4000);
+    if (!answer) return sendJson(res, 400, { ok: false, error: 'answer is required' });
+    const found = answerQuestion(Number(parts[2]), answer, 'interface');
+    return found ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { ok: false, error: 'No pending question with that id' });
   }
 
   if (url.pathname === '/api/events/history' && method === 'GET') return sendJson(res, 200, { ok: true, events: store.listEvents(200) });

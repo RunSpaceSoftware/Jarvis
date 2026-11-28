@@ -9,7 +9,8 @@ import { Telegram, safeAttachmentName } from './telegram.mjs';
 import { parseCompletion } from './llm.mjs';
 
 const cfg = loadConfig();
-const ctx = { cfg, mcp: null, telegram: null, emit: () => {} };
+// Selfcheck is unattended: exercise the tool, not the human approval gate.
+const ctx = { cfg: { ...cfg, safety: { ...cfg.safety, approveShell: false } }, mcp: null, telegram: null, emit: () => {} };
 const ws = workspaceDir(cfg);
 const file = path.join(ws, '.jarvis-selfcheck.txt');
 

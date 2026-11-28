@@ -208,6 +208,8 @@
           <div class="panel-head"><span>SANDBOX</span><span class="tag">WORKSPACE SCOPE</span></div>
           <label class="field"><span>Workspace folder (absolute path)</span><input id="cfgWorkspace" placeholder="D:\JarvisWork"/></label>
           <label class="switch wide"><input type="checkbox" id="cfgShell"/><span class="track"></span>Enable command execution (allowlisted programs only)</label>
+          <label class="switch wide"><input type="checkbox" id="cfgApproveShell"/><span class="track"></span>Ask me before every command (Approve / Deny in the HUD and Telegram)</label>
+          <label class="switch wide"><input type="checkbox" id="cfgRequireApproval"/><span class="track"></span>Ask me before external writes (Google, GitHub, HTTP)</label>
           <label class="field"><span>Allowed commands (one per line or comma separated)</span><textarea id="cfgAllowed" rows="4" placeholder="node&#10;npm&#10;git"></textarea></label>
           <p class="micro">File tools cannot read or write outside this folder. Commands run without a shell, so pipes, redirection, <code>&amp;&amp;</code> and variables are not interpreted. Allowed programs can still reach outside paths — only allow tools you trust.</p>
         </div>

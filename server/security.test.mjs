@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isPrivateAddress, assertPublicUrl, safeFetchText } from './netguard.mjs';
 import { originProblem, tokenOk, allowedHostSet, linkTokenOk } from './auth.mjs';
-import { requireApproval, listApprovals, resolveApproval } from './approvals.mjs';
+import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestion, pendingQuestionForMessage } from './approvals.mjs';
 import { executeTool } from './tools.mjs';
 import { mergeConfig, isLocalBase } from './config.mjs';
 
@@ -73,6 +73,58 @@ test('approvals: approve, deny and abort', async () => {
   assert.equal(listApprovals().length, 0);
 });
 
+test('questions: Telegram buttons, message mapping and answer', async () => {
+  const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
+  let sent;
+  const ctx = {
+    cfg,
+    telegram: {
+      ready: () => true,
+      send: (text, chatId, opts) => {
+        sent = { text, chatId, opts };
+        opts.onMessageId(77, '55');
+        return Promise.resolve();
+      }
+    }
+  };
+  const answer = askUser(ctx, 'Which option?', ['Alpha', 'Beta']);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(sent, 'question was posted to Telegram');
+  assert.match(sent.text, /Which option\?/);
+  assert.equal(sent.opts.replyMarkup.inline_keyboard[0][0].text, 'Alpha');
+  assert.match(sent.opts.replyMarkup.inline_keyboard[0][0].callback_data, new RegExp('^ask:' + listApprovals()[0].id + ':[a-f0-9]{16}:0$'));
+  assert.deepEqual(pendingQuestionForMessage('55', 77), { id: listApprovals()[0].id });
+  assert.equal(answerQuestion(listApprovals()[0].id, 'Beta', 'telegram'), true);
+  assert.equal(await answer, 'Beta');
+  assert.equal(listApprovals().length, 0);
+  const free = askUser(ctx, 'Anything else?');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.opts.replyMarkup, undefined);
+  assert.equal(answerQuestion(listApprovals()[0].id, 'A custom answer'), true);
+  assert.equal(await free, 'A custom answer');
+});
+
+test('approvals: Telegram keyboard says Yes and No', async () => {
+  const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
+  let sent;
+  const ctx = {
+    cfg,
+    telegram: {
+      ready: () => true,
+      send: (text, chatId, opts) => {
+        sent = { text, opts };
+        opts.onMessageId(88, '55');
+        return Promise.resolve();
+      }
+    }
+  };
+  const run = requireApproval(ctx, 'shell', 'Run: node --version');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(sent.opts.replyMarkup.inline_keyboard[0].map((b) => b.text), ['Yes', 'No']);
+  assert.match(sent.opts.replyMarkup.inline_keyboard[0][0].callback_data, new RegExp('^approval:' + listApprovals()[0].id + ':[a-f0-9]{16}:yes$'));
+  resolveApproval(listApprovals()[0].id, true);
+  await run;
+});
 test('a model-supplied confirm=true does not skip approval', async () => {
   const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
   let requestedId = null;

@@ -40,7 +40,7 @@ const DEFAULTS = {
     allowedCommands: [],
     blockSecrets: true,
     requireApproval: true,
-    approveShell: false
+    approveShell: true
   }
 };
 
