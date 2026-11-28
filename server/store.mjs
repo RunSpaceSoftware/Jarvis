@@ -14,12 +14,15 @@ CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY, kind TEXT, text TEX
 CREATE TABLE IF NOT EXISTS goals (id INTEGER PRIMARY KEY, title TEXT, detail TEXT, status TEXT, progress INTEGER DEFAULT 0, note TEXT, created_at INTEGER, updated_at INTEGER, next_wake INTEGER, iterations INTEGER DEFAULT 0, last_update INTEGER);
 CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, goal_id INTEGER, started_at INTEGER, ended_at INTEGER, status TEXT, summary TEXT, steps INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY, text TEXT NOT NULL, due_at INTEGER NOT NULL, repeat_sec INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', created_at INTEGER, fired_at INTEGER);
+CREATE TABLE IF NOT EXISTS automations (id INTEGER PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, kind TEXT NOT NULL, every_sec INTEGER DEFAULT 0, at_time TEXT DEFAULT '', weekdays TEXT DEFAULT '', next_run INTEGER DEFAULT 0, last_run INTEGER DEFAULT 0, last_status TEXT DEFAULT '', last_result TEXT DEFAULT '', enabled INTEGER DEFAULT 1, token TEXT DEFAULT '', created_at INTEGER);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, type TEXT, text TEXT, data TEXT, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 `);
 try { db.exec('ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0'); } catch {}
 db.exec('CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);');
 db.exec('CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);');
+db.exec('CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, next_run);');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_automations_token ON automations(token) WHERE token != \'\';');
 archiveOld();
 
 export function now() { return Date.now(); }
@@ -154,8 +157,10 @@ export function nextDueGoal(at = now()) {
   return db.prepare("SELECT * FROM goals WHERE status = 'active' AND (next_wake IS NULL OR next_wake <= ?) ORDER BY next_wake ASC LIMIT 1").get(at) || null;
 }
 export function nextWakeTime() {
-  const row = db.prepare("SELECT MIN(next_wake) AS t FROM goals WHERE status = 'active'").get();
-  return row?.t ?? null;
+  const goal = db.prepare("SELECT MIN(next_wake) AS t FROM goals WHERE status = 'active'").get()?.t;
+  const automation = nextAutomationTime();
+  const times = [goal, automation].filter((t) => Number.isFinite(t) && t > 0);
+  return times.length ? Math.min(...times) : null;
 }
 
 export function createReminder({ text, dueAt, repeatSec = 0 }) {
@@ -190,6 +195,44 @@ export function cancelReminder(id) {
 }
 export function deleteReminder(id) {
   db.prepare('DELETE FROM reminders WHERE id = ?').run(id);
+}
+
+export function createAutomation(input = {}) {
+  const { name, prompt, kind, token = '' } = input;
+  const everySec = input.everySec ?? input.every_sec;
+  const atTime = input.atTime ?? input.at_time;
+  const nextRun = input.nextRun ?? input.next_run;
+  const t = now();
+  const info = db.prepare('INSERT INTO automations(name, prompt, kind, every_sec, at_time, weekdays, next_run, last_run, last_status, last_result, enabled, token, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(String(name), String(prompt), String(kind), Math.max(0, Math.floor(Number(everySec) || 0)), String(atTime || ''), String(input.weekdays || ''), Number(nextRun) || 0, 0, '', '', 1, String(token || ''), t);
+  return getAutomation(Number(info.lastInsertRowid));
+}
+export function getAutomation(id) {
+  return db.prepare('SELECT * FROM automations WHERE id = ?').get(id) || null;
+}
+export function listAutomations(limit = 50) {
+  return db.prepare('SELECT * FROM automations ORDER BY id DESC LIMIT ?').all(limit);
+}
+export function getWebhookByToken(token) {
+  return db.prepare("SELECT * FROM automations WHERE kind = 'webhook' AND token = ?").get(String(token || '')) || null;
+}
+export function updateAutomation(id, patch) {
+  const a = getAutomation(id);
+  if (!a) return null;
+  const next = { ...a, ...patch };
+  db.prepare('UPDATE automations SET name = ?, prompt = ?, kind = ?, every_sec = ?, at_time = ?, weekdays = ?, next_run = ?, last_run = ?, last_status = ?, last_result = ?, enabled = ?, token = ? WHERE id = ?')
+    .run(next.name, next.prompt, next.kind, next.every_sec ?? 0, next.at_time ?? '', next.weekdays ?? '', next.next_run ?? 0, next.last_run ?? 0, next.last_status ?? '', next.last_result ?? '', next.enabled ? 1 : 0, next.token ?? '', id);
+  return getAutomation(id);
+}
+export function deleteAutomation(id) {
+  return db.prepare('DELETE FROM automations WHERE id = ?').run(id).changes > 0;
+}
+export function dueAutomations(at = now(), limit = 10) {
+  return db.prepare("SELECT * FROM automations WHERE enabled = 1 AND kind != 'webhook' AND next_run > 0 AND next_run <= ? ORDER BY next_run ASC LIMIT ?").all(at, limit);
+}
+export function nextAutomationTime() {
+  const row = db.prepare("SELECT MIN(next_run) AS t FROM automations WHERE enabled = 1 AND kind != 'webhook' AND next_run > 0").get();
+  return row?.t ?? null;
 }
 
 export function startRun(goalId) {

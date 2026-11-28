@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { listApprovals, resolveApproval } from './approvals.mjs';
+import { listApprovals, getPending, resolveApproval, answerQuestion, pendingQuestionForMessage } from './approvals.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, ensureWorkspace, telegramToken, saveConfig } from './config.mjs';
@@ -132,7 +132,8 @@ export class Telegram {
   async loop() {
     while (!this.stopped) {
       try {
-        const res = await fetch(api('getUpdates') + '?timeout=25&allowed_updates=%5B%22message%22%5D&offset=' + (this.offset + 1), {
+        const allowed = encodeURIComponent(JSON.stringify(['message', 'callback_query']));
+        const res = await fetch(api('getUpdates') + '?timeout=25&allowed_updates=' + allowed + '&offset=' + (this.offset + 1), {
           signal: AbortSignal.timeout(40000)
         });
         const data = await res.json();
@@ -143,6 +144,9 @@ export class Telegram {
           store.kvSet('tg_offset', this.offset);
           if (update.message) await this.handle(update.message).catch((err) => {
             this.agent.emit('log', { level: 'warn', text: 'Telegram handler: ' + err.message });
+          });
+          if (update.callback_query) await this.handleCallback(update.callback_query).catch((err) => {
+            this.agent.emit('log', { level: 'warn', text: 'Telegram callback: ' + err.message });
           });
         }
       } catch (err) {
@@ -200,6 +204,15 @@ export class Telegram {
     if (!pairedUser && !isPrivate) this.ignored('the paired chat is a group and no user was recorded when it was paired, so anyone in it can command Jarvis; re-pair from a private chat to lock it to you', chatId);
     if (hasMedia) { await this.handleAttachment(msg, chatId); return; }
     if (!text) return;
+    const replyTo = Number(msg.reply_to_message?.message_id || 0);
+    if (replyTo) {
+      const waiting = pendingQuestionForMessage(chatId, replyTo);
+      if (waiting) {
+        const ok = answerQuestion(waiting.id, text, 'telegram');
+        await this.send(ok ? '✅ Answer recorded for question #' + waiting.id + '.' : 'That question is no longer open.', chatId);
+        return;
+      }
+    }
     const decision = text.match(/^\/(approve|deny)\s+(\d+)$/i);
     if (decision) {
       const yes = decision[1].toLowerCase() === 'approve';
@@ -209,7 +222,7 @@ export class Telegram {
     }
     if (/^\/approvals/i.test(text)) {
       const open = listApprovals();
-      await this.send(open.length ? open.map((a) => '#' + a.id + ' ' + a.tool + '\n' + a.summary).join('\n\n') + '\n\n/approve <id> or /deny <id>' : 'Nothing is waiting for approval.', chatId);
+      await this.send(open.length ? open.map((a) => '#' + a.id + ' ' + (a.kind === 'question' ? 'Question' : a.tool) + '\n' + a.summary).join('\n\n') + '\n\nUse the buttons, reply to a question, or /approve <id> /deny <id> for approvals.' : 'Nothing is waiting for approval.', chatId);
       return;
     }
     if (/^\/start|^\/help/i.test(text)) {
@@ -256,6 +269,67 @@ export class Telegram {
     }
     if (this.agent.pumping) await this.send('⏳ Picked it up. I am mid-task; your message will steer me at the next step.', chatId).catch(() => {});
     this.agent.enqueue(text, 'telegram', { chatId });
+  }
+
+  async handleCallback(query) {
+    const chatId = String(query.message?.chat?.id || '');
+    const paired = String(this.cfg.telegram.chatId || '');
+    if (!chatId || chatId !== paired) { await this.answerCallback(query.id, 'Not authorized'); return; }
+    const pairedUser = String(this.cfg.telegram.userId || '');
+    if (pairedUser && String(query.from?.id || '') !== pairedUser) { await this.answerCallback(query.id, 'Not authorized'); return; }
+    const data = String(query.data || '');
+    let match = data.match(/^approval:(\d+):([a-f0-9]{16}):(yes|no)$/);
+    if (match) {
+      const request = getPending(Number(match[1]));
+      if (!request || request.token !== match[2]) { await this.answerCallback(query.id, 'Already handled'); return; }
+      const yes = match[3] === 'yes';
+      const found = resolveApproval(request.id, yes, 'telegram');
+      await this.answerCallback(query.id, found ? (yes ? 'Approved' : 'Denied') : 'Already handled');
+      return;
+    }
+    match = data.match(/^ask:(\d+):([a-f0-9]{16}):(\d+)$/);
+    if (match) {
+      const request = getPending(Number(match[1]));
+      const option = request?.kind === 'question' && request.token === match[2] ? request.options[Number(match[3])] : undefined;
+      if (!request || typeof option !== 'string') { await this.answerCallback(query.id, 'Already handled'); return; }
+      const found = answerQuestion(request.id, option, 'telegram');
+      await this.answerCallback(query.id, found ? 'Answer recorded' : 'Already handled');
+      return;
+    }
+    await this.answerCallback(query.id, 'Unknown action');
+  }
+
+  async answerCallback(id, text) {
+    if (!id) return;
+    try {
+      await fetch(api('answerCallbackQuery'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_query_id: String(id), text: String(text || '').slice(0, 200) }),
+        signal: AbortSignal.timeout(15000)
+      });
+    } catch {}
+  }
+
+  async markRequest(request, label) {
+    const target = String(request?.chatId || this.cfg.telegram.chatId || '');
+    if (!target || !request?.messageId) return;
+    const answer = request.answer ? '\n\nAnswer: ' + request.answer : '';
+    const text = (String(label || '✅ Done') + '\n\n' + request.summary + answer).slice(0, 3800);
+    const res = await fetch(api('editMessageText'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: target,
+        message_id: request.messageId,
+        text,
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [] }
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!data.ok) throw new Error(data.description || 'editMessageText failed');
   }
 
   async handleAttachment(msg, chatId) {
@@ -343,16 +417,21 @@ export class Telegram {
     if (!clean) return 'Nothing to send.';
     const chunks = [];
     for (let i = 0; i < clean.length; i += 3800) chunks.push(clean.slice(i, i + 3800));
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const payload = { chat_id: target, text: chunks[i], disable_web_page_preview: true };
+      if (i === chunks.length - 1 && opts.replyMarkup) payload.reply_markup = opts.replyMarkup;
       const res = await fetch(api('sendMessage'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: target, text: chunk, disable_web_page_preview: true }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(20000)
       });
       const data = await res.json();
       if (!data.ok) throw new Error(data.description || 'sendMessage failed');
       this.sent++;
+      if (i === chunks.length - 1) {
+        try { opts.onMessageId?.(data.result?.message_id, target); } catch {}
+      }
     }
     if (opts.voice && this.cfg.telegram.voiceReplies && this.voiceDue()) {
       this.lastVoiceAt = Date.now();

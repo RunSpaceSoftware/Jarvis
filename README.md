@@ -1,6 +1,6 @@
 # JARVIS
 
-A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, timed reminders, MCP servers, and a Telegram bridge. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
+A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, scheduled tasks and inbound webhooks, timed reminders, MCP servers, and a Telegram bridge. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
 
 ```
   http://127.0.0.1:8787
@@ -54,6 +54,17 @@ Ask naturally: **“Remind me in 30 minutes to stretch”** or **“Every day at
 - When one fires, it shows in the HUD, is spoken if **Spoken replies** is on, and is sent to Telegram if the bridge is connected.
 - They are notifications, not model turns: they do not consume tokens or start work. Use a mission when you want Jarvis to do something.
 
+### Schedules and webhooks
+
+Use **Automation** to run a prompt at an interval, at a local time, on chosen weekdays, once, or when an external service POSTs to a secret URL. Schedules run even when Autopilot is off; they are explicit tasks, not mission wake-ups.
+
+- Ask in chat ("every weekday at 8, summarize my calendar") or create one in **Automation**.
+- Runs are serialized with chat and missions, so they never overlap. A missed run fires once when the server starts again, then resumes its normal cadence.
+- Each run has normal tools, memory and sandbox access. The result appears in chat and is sent to Telegram when the bridge is connected.
+- **Once** tasks disable themselves after firing; pause, resume and delete any task from its card.
+- **Webhook** tasks get a secret URL like `/hook/<48 hex chars>`. POST JSON or plain text (max 64 KB) to it; the body is passed to the model as untrusted data inside a fenced block. Anyone with the URL can trigger work, so treat it as a password. The endpoint is intentionally outside the console login, but the normal Host allowlist still applies.
+- The server binds `127.0.0.1` by default. To receive webhooks from the internet, put it behind a tunnel or reverse proxy and add that hostname to `server.allowedHosts`; do not expose it without HTTPS and your own access control.
+
 ## 4. Telegram bridge
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
@@ -61,7 +72,7 @@ Ask naturally: **“Remind me in 30 minutes to stretch”** or **“Every day at
 3. The Settings panel shows a pairing code (8 digits, single use, valid for 15 minutes). On your phone send `/pair <code>` to the bot in a private chat.
 4. Talk to Jarvis by message. Replies to your last message are steering; `/stop` stops the current turn.
 
-Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`.
+Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages have Yes/No buttons; question messages have option buttons or accept a reply to that message.
 
 You can send images and documents to the bot. Files up to 20 MB are saved under `telegram-inbox/` in the configured workspace. Images go to `see_image`; PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Unsupported types are refused with a reply. Telegram voice messages from you are still ignored.
 
@@ -97,6 +108,7 @@ Speech recognition uses the browser’s Web Speech API — use Chrome or Edge an
 | `remember` / `recall` | Long-term memory |
 | `goal_create` / `goal_list` / `goal_update` | Missions |
 | `remind` / `reminder_list` / `reminder_cancel` | Timed and recurring reminders |
+| `automation` | Create, list, pause/resume or delete schedules and webhooks |
 | `list_skills` / `use_skill` | Load a skill's full instructions |
 | `browser` | Open a real Chrome/Edge window, snapshot, click, type, screenshot |
 | `google` | Gmail list/read/send and Google Calendar list/create |
@@ -105,6 +117,7 @@ Speech recognition uses the browser’s Web Speech API — use Chrome or Edge an
 | `git` | Read-only status, diff, log and show |
 | `github` | GitHub REST API with a token |
 | `http_request` | Allowlisted HTTP calls and outbound webhooks |
+| `ask_user` | Ask a blocking question in the HUD and Telegram; options or free text |
 | `send_telegram` | Message you from a mission |
 | `send_telegram_file` | Send a workspace image or document to the paired Telegram chat |
 | `mcp__<server>__<tool>` | Any connected MCP tool |
@@ -218,7 +231,7 @@ Only the first program name is checked; arguments are passed literally. Commands
 
 **API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies, and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
 
-**Approvals.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments, in the interface and on Telegram (`/approve <id>`, `/deny <id>`). A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. Set `safety.approveShell` to `true` to gate every shell command as well. Setting `safety.requireApproval` to `false` goes back to model-only confirmation, which is not recommended.
+**Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Yes** and **No** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
 
 **Outbound requests.** `web_fetch` refuses loopback, private, link-local and cloud-metadata addresses, validates every redirect hop, checks the address at connect time (so DNS rebinding cannot swap it afterwards) and caps response size. The `browser` tool refuses local and private targets unless `integrations.browser.allowLocal` is `true` (needed to test a dev server). Output from web, email, document, GitHub, HTTP and MCP tools is fenced as untrusted data before the model sees it. That lowers prompt-injection risk but cannot remove it, which is why approvals exist.
 
@@ -252,7 +265,8 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 
 ```
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
-          store.mjs (SQLite), telegram.mjs, skills.mjs, config.mjs, selfcheck.mjs,
+          automations.mjs (schedules/webhooks), store.mjs (SQLite), telegram.mjs,
+          skills.mjs, config.mjs, selfcheck.mjs,
           browser.mjs, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
           github.mjs, git.mjs, http.mjs
 web/      index.html, style.css, app.js (no build step)
