@@ -26,10 +26,22 @@ const state = {
   ttsWarned: false,
   ttsError: '',
   speechSeq: 0,
-  rec: null,
+  voiceLeader: false,
+  lastSpoken: '',
+  lastSpokenAt: 0,
   recMode: 'command',
   armedUntil: 0,
-  voiceSupported: false
+  voiceSupported: false,
+  voiceStream: null,
+  audioCtx: null,
+  micSource: null,
+  voiceSink: null,
+  analyser: null,
+  capture: null,
+  recorder: null,
+  voiceGen: 0,
+  starting: false,
+  voiceStatus: ''
 };
 
 const VIEW_META = {
@@ -828,6 +840,12 @@ function hydrateSettings() {
   val('#cfgAllowed', (c.safety.allowedCommands || []).join('\n'));
   val('#cfgTgMinutes', c.telegram.updateMinutes);
   val('#cfgWakeWord', c.voice.wakeWord);
+  const sttEngine = String(c.voice.transcribeEngine || 'api').toLowerCase();
+  val('#cfgSttEngine', sttEngine === 'local' ? 'local' : 'api');
+  val('#cfgSttModel', c.voice.transcribeModel || 'gpt-4o-mini-transcribe');
+  val('#cfgSttBase', c.voice.transcribeBaseUrl || 'https://api.openai.com/v1');
+  val('#cfgLocalModel', c.voice.localModel || 'base.en');
+  val('#cfgSttLang', c.voice.language || 'en');
   $('#cfgAutopilot').checked = Boolean(c.agent.autopilot);
   $('#cfgShell').checked = Boolean(c.safety.allowShell);
   $('#cfgApproveShell').checked = Boolean(c.safety.approveShell);
@@ -841,6 +859,20 @@ function hydrateSettings() {
   $('#keyPath').textContent = c.paths?.keyFile || 'secrets/model_key.txt';
   $('#keyStatus').textContent = c.secrets.modelKey ? 'stored' : 'missing';
   $('#keyStatus').className = 'tag ' + (c.secrets.modelKey ? '' : 'warn');
+  const sttKey = $('#sttKeyStatus');
+  if (sttKey) {
+    if (sttEngine === 'local') {
+      sttKey.textContent = 'not needed';
+      sttKey.className = 'tag';
+    } else {
+      const sttBase = String(c.voice.transcribeBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      const chatBase = String(c.model.baseUrl || '').replace(/\/+$/, '');
+      const sttState = c.secrets.transcribeKey ? 'stored'
+        : (sttBase === chatBase && c.secrets.modelKey ? 'chat key' : (localSttBase(sttBase) ? 'not needed' : 'missing'));
+      sttKey.textContent = sttState;
+      sttKey.className = 'tag ' + (sttState === 'missing' ? 'warn' : '');
+    }
+  }
   $('#modelConfigured').textContent = c.model.configured ? 'ready' : 'no key';
   $('#modelConfigured').className = 'tag ' + (c.model.configured ? '' : 'warn');
   const tg = state.agent.telegram || {};
@@ -879,7 +911,7 @@ async function saveSettings() {
       maxGoalRuns: num('#cfgMaxRuns', fallback.agent.maxGoalRuns ?? 200, 1)
     },
     telegram: { enabled: $('#cfgTgEnabled').checked, updateMinutes: num('#cfgTgMinutes', fallback.telegram.updateMinutes ?? 3, 0), voiceReplies: $('#cfgTgVoice').checked },
-    voice: { wakeWord: $('#cfgWakeWord').value.trim() || 'jarvis', autoSpeak: $('#cfgAutoSpeak').checked, name: $('#cfgVoice').value },
+    voice: { wakeWord: $('#cfgWakeWord').value.trim() || 'jarvis', autoSpeak: $('#cfgAutoSpeak').checked, name: $('#cfgVoice').value, transcribeEngine: $('#cfgSttEngine').value, transcribeModel: $('#cfgSttModel').value.trim() || 'gpt-4o-mini-transcribe', transcribeBaseUrl: $('#cfgSttBase').value.trim() || 'https://api.openai.com/v1', localModel: $('#cfgLocalModel').value.trim() || 'base.en', language: $('#cfgSttLang').value.trim() || 'en' },
     safety: {
       workspace,
       allowShell: $('#cfgShell').checked,
@@ -913,6 +945,18 @@ async function saveModelKey() {
   } catch (err) { toast(err.message, true); }
 }
 
+async function saveTranscribeKey() {
+  const value = $('#secretTranscribeKey').value.trim();
+  if (!value) return toast('Paste a transcription key first', true);
+  try {
+    const res = await api('/api/secrets', { method: 'POST', body: { transcribeKey: value } });
+    state.config = res.config;
+    $('#secretTranscribeKey').value = '';
+    hydrateSettings();
+    toast('Transcription key saved');
+  } catch (err) { toast(err.message, true); }
+}
+
 async function saveTelegram() {
   const token = $('#secretTelegram').value.trim();
   try {
@@ -940,72 +984,316 @@ async function refreshMcp() {
   } catch (err) { toast(err.message, true); }
 }
 
+function setVoiceState(text) {
+  state.voiceStatus = String(text || '');
+  const el = $('#voiceState');
+  if (el) el.textContent = state.voiceStatus;
+}
+
 function updateVoiceUi() {
   const mic = $('#micBtn');
   const rail = $('#railVoice');
   if (!mic) return;
   mic.disabled = !state.voiceSupported;
-  mic.title = state.voiceSupported ? 'Push to talk' : 'Speech recognition needs Chrome or Edge';
+  mic.title = state.voiceSupported ? (state.listening ? 'Stop listening' : 'Push to talk') : 'Voice input needs microphone recording support';
   mic.classList.toggle('live', state.listening && state.recMode === 'command');
-  rail.classList.toggle('live', state.listening);
-  $('#wakeToggle').checked = state.wake;
-  $('#speakToggle').checked = state.speak;
+  if (rail) rail.classList.toggle('live', state.listening);
+  const wakeToggle = $('#wakeToggle');
+  if (wakeToggle) wakeToggle.checked = state.wake;
+  const speakToggle = $('#speakToggle');
+  if (speakToggle) speakToggle.checked = state.speak;
   const word = state.config?.voice?.wakeWord || 'jarvis';
-  $('#wakeWord').textContent = word;
-  if (!state.listening) $('#voiceState').textContent = '';
+  const wakeWord = $('#wakeWord');
+  if (wakeWord) wakeWord.textContent = word;
+  setVoiceState(state.voiceStatus);
 }
 
 function initVoice() {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
-    state.voiceSupported = false;
-    updateVoiceUi();
-    return;
-  }
-  state.voiceSupported = true;
-  const rec = new SR();
-  rec.lang = 'en-US';
-  rec.interimResults = true;
-  rec.continuous = false;
-  rec.onstart = () => { state.listening = true; updateVoiceUi(); renderHud(); };
-  rec.onend = () => {
-    const restart = state.wake && state.recMode === 'wake';
-    state.listening = false;
-    updateVoiceUi();
-    renderHud();
-    if (restart) setTimeout(() => { if (state.wake && state.recMode === 'wake' && !state.listening) startRecognition('wake'); }, 500);
-  };
-  rec.onerror = (e) => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-      state.wake = false;
-      toast('Microphone permission was denied', true);
-    } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
-      toast('Speech error: ' + e.error, true);
-    }
-    updateVoiceUi();
-  };
-  rec.onresult = onSpeech;
-  state.rec = rec;
+  state.voiceSupported = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && (window.AudioContext || window.webkitAudioContext));
   updateVoiceUi();
 }
 
-function onSpeech(event) {
-  let finalText = '';
-  let interim = '';
-  for (let i = event.resultIndex; i < event.results.length; i++) {
-    const piece = event.results[i][0]?.transcript || '';
-    if (event.results[i].isFinal) finalText += piece + ' ';
-    else interim += piece + ' ';
+function claimVoiceLeader() {
+  // Several Jarvis tabs receive the same turn_end; only one should speak.
+  if (!navigator.locks?.request) { state.voiceLeader = true; return; }
+  try {
+    navigator.locks.request('jarvis-voice-leader', { mode: 'exclusive' }, async () => {
+      state.voiceLeader = true;
+      await new Promise(() => {}); // held until this tab closes
+    }).catch(() => { state.voiceLeader = true; });
+  } catch {
+    state.voiceLeader = true;
   }
-  if (interim.trim()) $('#voiceState').textContent = '“' + interim.trim().slice(0, 70) + '”';
-  const text = finalText.trim();
-  if (!text) return;
-  $('#voiceState').textContent = '';
-  if (state.recMode === 'wake') handleWakePhrase(text);
-  else {
-    stopRecognition();
-    sendMessage(text);
+}
+
+function localSttBase(base) {
+  return /^https?:\/\/(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(String(base || ''));
+}
+
+function transcriptionReady() {
+  if (String(state.config?.voice?.transcribeEngine || 'api').toLowerCase() === 'local') return true;
+  const base = String(state.config?.voice?.transcribeBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const chat = String(state.config?.model?.baseUrl || '').replace(/\/+$/, '');
+  if (state.config?.secrets?.transcribeKey) return true;
+  if (base === chat && state.config?.secrets?.modelKey) return true;
+  return localSttBase(base);
+}
+
+function audioMime() {
+  const M = window.MediaRecorder;
+  if (!M?.isTypeSupported) return '';
+  return ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find((t) => M.isTypeSupported(t)) || '';
+}
+
+async function ensureMic() {
+  if (state.voiceStream?.active && state.analyser) return;
+  releaseMic();
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot record audio.');
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) { stream.getTracks().forEach((t) => t.stop()); throw new Error('This browser cannot analyse audio.'); }
+  const ctx = state.audioCtx && state.audioCtx.state !== 'closed' ? state.audioCtx : new Ctx();
+  state.audioCtx = ctx;
+  if (ctx.state === 'suspended') await ctx.resume();
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = 0.35;
+  const sink = ctx.createGain();
+  sink.gain.value = 0;
+  source.connect(analyser);
+  source.connect(sink);
+  sink.connect(ctx.destination);
+  state.voiceStream = stream;
+  state.micSource = source;
+  state.voiceSink = sink;
+  state.analyser = analyser;
+}
+
+function releaseMic() {
+  const capture = state.capture;
+  state.capture = null;
+  try { capture?.stop('cancelled'); } catch {}
+  try { state.voiceStream?.getTracks().forEach((t) => t.stop()); } catch {}
+  try { state.micSource?.disconnect(); } catch {}
+  try { state.voiceSink?.disconnect(); } catch {}
+  state.voiceStream = null;
+  state.micSource = null;
+  state.voiceSink = null;
+  state.analyser = null;
+  state.recorder = null;
+}
+
+function recordUtterance(mode) {
+  const analyser = state.analyser;
+  const stream = state.voiceStream;
+  if (!analyser || !stream) return Promise.resolve({ reason: 'error', error: new Error('Microphone is not ready') });
+  const mime = audioMime();
+  return new Promise((resolve) => {
+    let rec;
+    try { rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+    catch (err) { resolve({ reason: 'error', error: err }); return; }
+    const chunks = [];
+    const sample = new Float32Array(analyser.fftSize);
+    let settled = false;
+    let stopping = false;
+    let reason = '';
+    let heard = false;
+    let hits = 0;
+    let speechAt = 0;
+    let quietAt = 0;
+    let raf = 0;
+    let guard = 0;
+    const started = performance.now();
+    const api = { stop: (why = 'cancelled') => stop(why) };
+    function finalize() {
+      if (settled) return;
+      settled = true;
+      cancelAnimationFrame(raf);
+      clearTimeout(guard);
+      if (state.capture === api) state.capture = null;
+      if (state.recorder === rec) state.recorder = null;
+      resolve({ blob: new Blob(chunks, { type: rec.mimeType || mime || 'audio/webm' }), heard, reason });
+    }
+    function stop(why = 'cancelled') {
+      if (settled || stopping) return;
+      stopping = true;
+      reason = why;
+      cancelAnimationFrame(raf);
+      clearTimeout(guard);
+      if (rec.state === 'inactive') finalize();
+      else {
+        try { rec.stop(); } catch { finalize(); }
+        setTimeout(() => { if (!settled) finalize(); }, 1200);
+      }
+    }
+    state.capture = api;
+    state.recorder = rec;
+    rec.ondataavailable = (event) => { if (event.data?.size) chunks.push(event.data); };
+    rec.onstop = finalize;
+    rec.onerror = () => stop('error');
+    try { rec.start(200); }
+    catch (err) {
+      if (state.capture === api) state.capture = null;
+      if (state.recorder === rec) state.recorder = null;
+      resolve({ reason: 'error', error: err });
+      return;
+    }
+    function tick() {
+      if (settled || stopping) return;
+      if (state.speaking) { stop('speaking'); return; }
+      analyser.getFloatTimeDomainData(sample);
+      let sum = 0;
+      for (let i = 0; i < sample.length; i++) sum += sample[i] * sample[i];
+      const level = Math.sqrt(sum / sample.length);
+      const now = performance.now();
+      if (level > 0.015) {
+        hits++;
+        if (hits >= 3) {
+          if (!heard) { heard = true; speechAt = now; }
+          quietAt = 0;
+        }
+      } else {
+        hits = 0;
+        if (heard) {
+          if (!quietAt) quietAt = now;
+          if (now - quietAt >= 1100 && now - speechAt >= 350) { stop('silence'); return; }
+        }
+      }
+      if (now - started >= 20000) { stop('timeout'); return; }
+      if (!heard && now - started >= (mode === 'wake' ? 10000 : 9000)) { stop('no-speech'); return; }
+      raf = requestAnimationFrame(tick);
+    }
+    guard = setTimeout(() => stop('timeout'), 22500);
+    raf = requestAnimationFrame(tick);
+  });
+}
+
+async function transcribeClip(blob) {
+  const local = String(state.config?.voice?.transcribeEngine || 'api').toLowerCase() === 'local';
+  const res = await fetch('/api/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': blob.type || 'audio/webm' },
+    body: blob,
+    signal: AbortSignal.timeout?.(local ? 305000 : 95000)
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  if (!res.ok || data.ok === false) throw new Error(data.error || ('Transcription failed (HTTP ' + res.status + ')'));
+  return String(data.text || '').trim();
+}
+
+async function startCommandCapture() {
+  const gen = ++state.voiceGen;
+  state.starting = true;
+  try {
+    await ensureMic();
+    state.starting = false;
+    if (gen !== state.voiceGen) { releaseMic(); return; }
+    if (state.speaking) stopSpeech();
+    state.wake = false;
+    state.recMode = 'command';
+    state.listening = true;
+    setVoiceState('Listening…');
+    updateVoiceUi();
+    renderHud();
+    const result = await recordUtterance('command');
+    if (gen !== state.voiceGen) return;
+    state.listening = false;
+    releaseMic();
+    updateVoiceUi();
+    renderHud();
+    if (result.reason === 'cancelled' || result.reason === 'speaking') return;
+    if (result.reason === 'error') { toast('Voice input: ' + (result.error?.message || 'Microphone failed'), true); return; }
+    if (!result.heard || !result.blob?.size) { toast('No speech detected', true); return; }
+    setVoiceState('Transcribing…');
+    const text = await transcribeClip(result.blob);
+    if (gen !== state.voiceGen) return;
+    if (!text) { toast('No speech recognized', true); return; }
+    setVoiceState('“' + text.slice(0, 70) + '”');
+    await sendMessage(text);
+  } catch (err) {
+    state.starting = false;
+    if (gen === state.voiceGen) toast('Voice input: ' + err.message, true);
+  } finally {
+    state.starting = false;
+    if (gen === state.voiceGen) {
+      state.listening = false;
+      state.recMode = null;
+      releaseMic();
+      setVoiceState('');
+      updateVoiceUi();
+      renderHud();
+    }
   }
+}
+
+async function startWake() {
+  const gen = ++state.voiceGen;
+  state.starting = true;
+  try {
+    await ensureMic();
+    state.starting = false;
+    if (gen !== state.voiceGen || !state.wake) { if (gen !== state.voiceGen) releaseMic(); return; }
+    state.recMode = 'wake';
+    state.listening = true;
+    setVoiceState('Wake word armed');
+    updateVoiceUi();
+    renderHud();
+    while (state.wake && gen === state.voiceGen) {
+      while (state.speaking && state.wake && gen === state.voiceGen) await new Promise((r) => setTimeout(r, 150));
+      if (!state.wake || gen !== state.voiceGen) break;
+      const result = await recordUtterance('wake');
+      if (!state.wake || gen !== state.voiceGen || result.reason === 'cancelled') break;
+      if (result.reason === 'error') {
+        if (gen === state.voiceGen) { state.wake = false; toast('Voice input: ' + (result.error?.message || 'Microphone failed'), true); }
+        break;
+      }
+      if (result.reason === 'speaking') continue;
+      if (!result.heard || !result.blob?.size) { await new Promise((r) => setTimeout(r, 100)); continue; }
+      setVoiceState('Transcribing…');
+      let text;
+      try { text = await transcribeClip(result.blob); }
+      catch (err) {
+        if (gen === state.voiceGen) { state.wake = false; toast('Voice input stopped: ' + err.message, true); }
+        break;
+      }
+      if (!state.wake || gen !== state.voiceGen) break;
+      if (!text) { setVoiceState('Wake word armed'); continue; }
+      setVoiceState('“' + text.slice(0, 70) + '”');
+      handleWakePhrase(text);
+      await new Promise((r) => setTimeout(r, 250));
+      if (state.wake && gen === state.voiceGen && Date.now() >= state.armedUntil) setVoiceState('Wake word armed');
+    }
+  } catch (err) {
+    state.starting = false;
+    if (gen === state.voiceGen) { state.wake = false; toast('Voice input: ' + err.message, true); }
+  } finally {
+    state.starting = false;
+    if (gen === state.voiceGen) {
+      state.listening = false;
+      state.recMode = null;
+      releaseMic();
+      setVoiceState('');
+      updateVoiceUi();
+      renderHud();
+    }
+  }
+}
+
+function stopVoice() {
+  state.voiceGen++;
+  state.wake = false;
+  state.listening = false;
+  state.recMode = null;
+  state.armedUntil = 0;
+  const capture = state.capture;
+  state.capture = null;
+  try { capture?.stop('cancelled'); } catch {}
+  releaseMic();
+  setVoiceState('');
+  updateVoiceUi();
+  renderHud();
 }
 
 function handleWakePhrase(text) {
@@ -1019,7 +1307,7 @@ function handleWakePhrase(text) {
       state.armedUntil = Date.now() + 9000;
       beep(880);
       speak('Yes?');
-      $('#voiceState').textContent = 'Listening…';
+      setVoiceState('Listening…');
     }
     return;
   }
@@ -1027,22 +1315,6 @@ function handleWakePhrase(text) {
     state.armedUntil = 0;
     sendMessage(text);
   }
-}
-
-function startRecognition(mode) {
-  if (!state.rec) { toast('Speech recognition needs Chrome or Edge', true); return; }
-  if (state.listening && state.recMode !== mode) stopRecognition();
-  state.recMode = mode;
-  state.rec.continuous = mode === 'wake';
-  try { state.rec.start(); } catch { /* already starting */ }
-}
-
-function stopRecognition() {
-  state.recMode = null;
-  state.listening = false;
-  try { state.rec.stop(); } catch {}
-  updateVoiceUi();
-  renderHud();
 }
 
 let audioCtx;
@@ -1125,14 +1397,29 @@ function loadVoices() {
 }
 
 function cleanSpeech(text) {
-  return String(text)
-    .replace(/```[\s\S]*?```/g, ' code block ')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, ' link ')
-    .replace(/[*_#>`]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 900);
+  let out = String(text || '');
+  out = out.replace(/```[\s\S]*?```/g, ' ');
+  out = out.replace(/~~~[\s\S]*?~~~/g, ' ');
+  out = out.replace(/```[\s\S]*$/g, ' ');
+  out = out.replace(/~~~[\s\S]*$/g, ' ');
+  out = out.replace(/`[^`\n]*`/g, ' ');
+  out = out.replace(/^\s*\|.*\|\s*$/gm, ' ');
+  out = out.replace(/^\s*(?:\$|PS>|npm|npx|pnpm|yarn|node|git|python|pip|cd|mkdir|curl|const|let|var|function|SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b.*$/gm, ' ');
+  out = out.replace(/^(?: {4}|\t).*$/gm, ' ');
+  out = out.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  out = out.replace(/https?:\/\/\S+/g, ' ');
+  out = out.replace(/<(code|pre|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+  out = out.replace(/<[^>]+>/g, ' ');
+  out = out.replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, ' ');
+  out = out.replace(/[#>*_~`|]/g, ' ');
+  out = out.replace(/\s+([.,!?;:])/g, '$1');
+  out = out.replace(/\s+/g, ' ').trim();
+  if (out.length > 900) {
+    const cut = out.slice(0, 900);
+    const stop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+    out = (stop > 300 ? cut.slice(0, stop + 1) : cut).trim();
+  }
+  return out;
 }
 
 function stopSpeech() {
@@ -1215,8 +1502,13 @@ async function speakNeural(text, voice, seq) {
 }
 
 function speak(text, voiceOverride) {
+  if (!state.voiceLeader) return;
   const plain = cleanSpeech(text);
   if (!plain) return;
+  const now = Date.now();
+  if (plain === state.lastSpoken && now - state.lastSpokenAt < 1500) return;
+  state.lastSpoken = plain;
+  state.lastSpokenAt = now;
   stopSpeech();
   const seq = state.speechSeq;
   const wanted = voiceOverride != null ? String(voiceOverride) : (state.config?.voice?.name || '');
@@ -1368,28 +1660,36 @@ async function addMcpServer() {
   }
 }
 
-function micClick() {
-  if (!state.voiceSupported) return toast('Speech recognition needs Chrome or Edge', true);
-  if (state.wake) { state.wake = false; updateVoiceUi(); }
-  const wasActive = state.listening || state.recMode === 'wake';
-  if (wasActive) stopRecognition();
-  setTimeout(() => startRecognition('command'), wasActive ? 280 : 0);
+async function micClick() {
+  if (!state.voiceSupported) return toast('Voice input needs microphone recording support', true);
+  if (!transcriptionReady()) return toast('Add a transcription key in Settings → Transcription Key', true);
+  if (state.starting) { stopVoice(); return; }
+  if (state.recMode === 'wake' && state.listening) {
+    stopVoice();
+    await startCommandCapture();
+    return;
+  }
+  if (state.listening) { stopVoice(); return; }
+  if (state.wake) stopVoice();
+  await startCommandCapture();
 }
 
 function toggleWake(on) {
   if (on && !state.voiceSupported) {
     $('#wakeToggle').checked = false;
-    return toast('Speech recognition needs Chrome or Edge', true);
+    return toast('Voice input needs microphone recording support', true);
   }
-  state.wake = Boolean(on);
-  updateVoiceUi();
-  if (on) {
-    beep(880);
-    startRecognition('wake');
-    toast('Wake word armed. Say “' + (state.config?.voice?.wakeWord || 'jarvis') + '” followed by a command.');
-  } else if (state.recMode === 'wake') {
-    stopRecognition();
+  if (on && !transcriptionReady()) {
+    $('#wakeToggle').checked = false;
+    return toast('Add a transcription key in Settings → Transcription Key', true);
   }
+  if (on && state.starting) { stopVoice(); return; }
+  if (!on) { stopVoice(); return; }
+  stopVoice();
+  state.wake = true;
+  beep(880);
+  startWake();
+  toast('Wake word armed. Say “' + (state.config?.voice?.wakeWord || 'jarvis') + '” followed by a command.');
 }
 
 async function createGoal() {
@@ -1556,6 +1856,7 @@ function bindEvents() {
   });
   $('#saveConfig').addEventListener('click', saveSettings);
   $('#saveModelKey').addEventListener('click', saveModelKey);
+  $('#saveTranscribeKey').addEventListener('click', saveTranscribeKey);
   $('#saveTelegram').addEventListener('click', saveTelegram);
   $('#telegramTest').addEventListener('click', async () => {
     try { await api('/api/telegram/test', { method: 'POST' }); toast('Test message sent'); }
@@ -1574,6 +1875,7 @@ async function init() {
   bindEvents();
   syncAutomationFields();
   initVoice();
+  claimVoiceLeader();
   try {
     await loadBootstrap();
   } catch (err) {

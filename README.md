@@ -25,6 +25,8 @@ Without it, spoken replies fall back to the browser’s installed voices.
 
 Put your model API key in **`secrets/model_key.txt`** (one line, no quotes), or paste it in **Settings → API Key**. The key never goes to the browser after saving; the UI only shows a `stored/missing` flag.
 
+Voice input works in cloud mode or fully locally with Whisper. In cloud mode the default is OpenAI at `https://api.openai.com/v1` with `gpt-4o-mini-transcribe`, which uses **`secrets/transcribe_key.txt`** (or **Settings → Transcription Key**) — your chat key is only reused when both base URLs are identical. You can instead set **Voice → Transcription base URL** to any OpenAI-compatible audio endpoint, such as Groq (`https://api.groq.com/openai/v1` + `whisper-large-v3-turbo`), or a local server. For local Whisper, install it with `python -m pip install faster-whisper`, then select **Voice → Transcription engine → Local Whisper** (details in §5).
+
 Before real work, open **Settings → Sandbox** and choose the folder Jarvis may use. Default is `workspace/` next to the project; point it at a dedicated folder if you want stronger separation, and add only the commands you trust.
 
 Default model is `gpt-4o-mini` at `https://api.openai.com/v1`. Any OpenAI-compatible endpoint works — OpenRouter, DeepSeek, Groq, Together, a local Ollama (`http://localhost:11434/v1`), LM Studio, vLLM. Local endpoints do not need a key. Change base URL and model in Settings or `config/config.json`.
@@ -74,7 +76,7 @@ Use **Automation** to run a prompt at an interval, at a local time, on chosen we
 
 Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages have Yes/No buttons; question messages have option buttons or accept a reply to that message.
 
-You can send images and documents to the bot. Files up to 20 MB are saved under `telegram-inbox/` in the configured workspace. Images go to `see_image`; PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Unsupported types are refused with a reply. Telegram voice messages from you are still ignored.
+You can send images, documents and voice notes to the bot. Images and documents up to 20 MB are saved under `telegram-inbox/` in the configured workspace; images go to `see_image`, and PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Voice notes are transcribed with the Voice settings, the transcript is sent back for confirmation, then handled as a normal message. Unsupported types are refused with a reply.
 
 Jarvis can send a workspace file back with `send_telegram_file`. JPEG, PNG and WebP images up to 10 MB are sent as photos; other files, or larger images, are sent as documents up to 50 MB. It only does this when you ask.
 
@@ -88,11 +90,13 @@ Telegram bots cannot place real phone calls. Voice notes are the honest equivale
 
 ## 5. Voice
 
-Speech recognition uses the browser’s Web Speech API — use Chrome or Edge and allow the microphone. Spoken replies use `edge-tts` neural voices when it is installed, with the browser voice as fallback.
+Speech is recorded with the browser microphone and sent to the selected speech-to-text engine: a cloud/OpenAI-compatible endpoint (`gpt-4o-mini-transcribe` on OpenAI by default) or a local `faster-whisper` model. The browser’s Web Speech API is not used. Spoken replies use `edge-tts` neural voices when installed, with the browser voice as fallback.
 
-- **Mic** = push to talk. Speech is transcribed and sent as a normal message.
-- **Wake word** = continuous listening in that tab. Say “Jarvis, …” or “Jarvis” then your command. The tab must stay open; audio is handled by the browser engine.
-- **Spoken replies** reads answers aloud (markdown and code stripped). Toggle any time.
+- **Mic** = push to talk. Recording stops after about a second of silence and the transcript is sent as a normal message.
+- **Wake word** = continuous listening in that tab. Say “Jarvis, …” or “Jarvis” then your command. The tab must stay open. Each detected phrase is transcribed on the server, so wake listening needs the transcription engine configured.
+- **Cloud** = set **Voice → API transcription base URL**, **API model** and **language**. The default endpoint needs a key in **Settings → Transcription Key**; a local OpenAI-compatible endpoint can run without one.
+- **Local Whisper** = install with `python -m pip install faster-whisper`, then set **Voice → Transcription engine → Local Whisper** and choose a model: `base.en` is the lightweight default, `small.en` is a good quality/speed tradeoff, and `large-v3` is the most accurate. `.en` models are English-only; use `base`, `small` or `large-v3` for other languages. The first transcription downloads the model to the Hugging Face cache, and later runs are offline. Local mode uses CPU int8 by default; set `JARVIS_WHISPER_DEVICE=cuda` and `JARVIS_WHISPER_COMPUTE=float16` for a CUDA GPU. Loading the model per clip makes wake listening slower than cloud mode.
+- **Spoken replies** reads answers aloud (code, commands, tables, URLs and markdown stripped). Only one open Jarvis tab speaks. Toggle any time.
 - **Spoken voice** is selectable in Settings, with a test button. `Auto` tries the British `en-GB-RyanNeural` voice first, then the best installed browser voice. You can also pick Sonia, Libby, Guy, Andrew, or Aria.
 - Neural playback needs `pip install edge-tts` and an internet connection. Audio is streamed to the browser as it is generated, so it starts before the full clip is ready. If synthesis fails, `Auto` falls back to the browser voice; an explicitly selected neural voice stays silent and shows an error instead of switching to Mark.
 - Wake word, voice, and default speaking are configurable in Settings.
@@ -195,7 +199,7 @@ Jarvis sees the index every turn and calls `use_skill` to load the body when rel
   "model": { "baseUrl": "…", "model": "…", "temperature": 0.6, "maxTokens": 4096, "contextMessages": 40, "compactAfter": 60 },
   "agent": { "autopilot": true, "autonomyIntervalSec": 180, "maxStepsPerTurn": 30, "maxGoalRuns": 200 },
   "telegram": { "enabled": false, "updateMinutes": 3, "voiceReplies": false },
-  "voice": { "wakeWord": "jarvis", "autoSpeak": false, "name": "" },
+  "voice": { "wakeWord": "jarvis", "autoSpeak": false, "name": "", "transcribeEngine": "api", "transcribeBaseUrl": "https://api.openai.com/v1", "transcribeModel": "gpt-4o-mini-transcribe", "localModel": "base.en", "language": "en" },
   "integrations": {
     "browser": { "path": "", "headless": false, "port": 9222 },
     "http": { "allowedHosts": ["api.example.com"] }
@@ -251,7 +255,11 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | 401/404 from model | Check base URL ends in `/v1`, model name, and key. |
 | Telegram `off` | Token missing; save it in Settings and enable the bridge. |
 | Telegram `error` | The status tooltip / server log has the Telegram error text. |
-| Wake word does nothing | Chrome/Edge, mic permission, tab open, and wake toggle on. |
+| Wake word does nothing | Allow the mic, keep the tab open, turn the wake toggle on, and check the transcription key/endpoint in Settings. |
+| `No transcription key` | Save one in **Settings → Transcription Key**, select **Local Whisper**, or point **Voice → API transcription base URL** at a local OpenAI-compatible server. |
+| `Local Whisper needs faster-whisper` | Run `python -m pip install faster-whisper` with the same Python that `python` starts. |
+| Local model download is slow | The first run downloads the model; later runs use the Hugging Face cache. `base.en` is much smaller than `small.en` or `large-v3`. |
+| Transcription API 401/404 | Cloud mode only: check the API base URL, model name and key; the chat provider may not host an audio model. |
 | MCP server fails | Run its command manually once (`npx -y …`); check Node is on PATH. |
 | Google says not connected | Save `secrets/google_client.json`, enable Gmail + Calendar APIs, then run `npm run google-auth`. |
 | Browser will not start | Set `integrations.browser.path` to `chrome.exe` or `msedge.exe`; make sure no other process owns the debug port. |
@@ -266,12 +274,12 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 ```
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
           automations.mjs (schedules/webhooks), store.mjs (SQLite), telegram.mjs,
-          skills.mjs, config.mjs, selfcheck.mjs,
+          skills.mjs, config.mjs, selfcheck.mjs, transcribe.mjs, whisper-local.py,
           browser.mjs, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
           github.mjs, git.mjs, http.mjs
 web/      index.html, style.css, app.js (no build step)
 skills/   research, coding
-secrets/  model_key.txt, telegram_token.txt (gitignored)
+secrets/  model_key.txt, transcribe_key.txt, telegram_token.txt (gitignored)
 data/     jarvis.db (gitignored)
 workspace/ default sandbox for file and shell tools (gitignored; change in Settings)
 ```
@@ -280,4 +288,4 @@ Self-check: `node server/selfcheck.mjs`.
 
 ---
 
-*Not checked: real Telegram delivery, a live model, and actual microphone capture require your accounts/hardware. Everything else is exercised locally.*
+*Not checked: real Telegram delivery, a live model, and actual microphone capture require your accounts/hardware. Local Whisper was exercised with generated audio; everything else is checked locally.*

@@ -87,7 +87,8 @@ export function originProblem(req, url, hosts) {
     const method = req.method || 'GET';
     const hasBody = Number(req.headers['content-length'] || 0) > 0 || req.headers['transfer-encoding'];
     if (['POST', 'PUT', 'PATCH'].includes(method) && hasBody && !/^application\/json\b/i.test(String(req.headers['content-type'] || ''))) {
-      return { status: 415, error: 'Content-Type must be application/json' };
+      const audioUpload = url.pathname === '/api/transcribe' && /^(audio\/|application\/octet-stream\b)/i.test(String(req.headers['content-type'] || ''));
+      if (!audioUpload) return { status: 415, error: 'Content-Type must be application/json' };
     }
   }
   return null;

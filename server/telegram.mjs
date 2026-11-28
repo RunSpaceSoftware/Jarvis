@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, ensureWorkspace, telegramToken, saveConfig } from './config.mjs';
 import * as store from './store.mjs';
+import { transcribeAudio } from './transcribe.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const api = (method) => 'https://api.telegram.org/bot' + telegramToken() + '/' + method;
@@ -164,7 +165,8 @@ export class Telegram {
   async handle(msg) {
     const chatId = String(msg.chat?.id || '');
     const text = (msg.text || '').trim();
-    const hasMedia = Boolean(msg.photo?.length || msg.document);
+    const voiceNote = msg.voice;
+    const hasMedia = Boolean(msg.photo?.length || msg.document || voiceNote);
     if (!chatId || (!text && !hasMedia)) return;
     if (msg.from?.is_bot) return;
     const isPrivate = !msg.chat?.type || msg.chat.type === 'private';
@@ -202,6 +204,7 @@ export class Telegram {
     const pairedUser = String(this.cfg.telegram.userId || '');
     if (pairedUser && String(msg.from?.id || '') !== pairedUser) { this.ignored('ignored a message from a different Telegram user than the one that paired', chatId); return; }
     if (!pairedUser && !isPrivate) this.ignored('the paired chat is a group and no user was recorded when it was paired, so anyone in it can command Jarvis; re-pair from a private chat to lock it to you', chatId);
+    if (voiceNote) { await this.handleVoice(voiceNote, chatId, msg.caption); return; }
     if (hasMedia) { await this.handleAttachment(msg, chatId); return; }
     if (!text) return;
     const replyTo = Number(msg.reply_to_message?.message_id || 0);
@@ -330,6 +333,43 @@ export class Telegram {
     });
     const data = await res.json().catch(() => ({}));
     if (!data.ok) throw new Error(data.description || 'editMessageText failed');
+  }
+
+  async handleVoice(voice, chatId, caption = '') {
+    if (!voice?.file_id) return;
+    if (Number(voice.file_size || 0) > MAX_DOWNLOAD) {
+      await this.send('That voice note is too large for Telegram bots (max 20 MB).', chatId);
+      return;
+    }
+    try {
+      await this.send('🎙️ Transcribing…', chatId);
+      const infoRes = await fetch(api('getFile') + '?file_id=' + encodeURIComponent(voice.file_id), { signal: AbortSignal.timeout(15000) });
+      const info = await infoRes.json();
+      if (!info.ok || !info.result?.file_path) throw new Error(info.description || 'getFile failed');
+      const filePath = info.result.file_path;
+      const url = 'https://api.telegram.org/file/bot' + telegramToken() + '/' + filePath.split('/').map(encodeURIComponent).join('/');
+      const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+      if (!res.ok) throw new Error('Telegram voice download failed (' + res.status + ')');
+      const buffer = Buffer.from(await res.arrayBuffer());
+      if (buffer.length > MAX_DOWNLOAD) throw new Error('Voice note is larger than 20 MB');
+      const mimeType = String(voice.mime_type || 'audio/ogg').split(';')[0].trim().toLowerCase();
+      const result = await transcribeAudio(this.cfg, buffer, { mimeType });
+      const transcript = String(result.text || '').trim().slice(0, 8000);
+      if (!transcript) throw new Error('The transcription was empty');
+      await this.send('🎙️ ' + transcript.slice(0, 3500), chatId);
+      const extra = String(caption || '').trim().slice(0, 2000);
+      const prompt = [
+        'The user sent a Telegram voice note. This is their message:',
+        transcript,
+        extra ? 'Caption: ' + extra : '',
+        'Reply to the user in Telegram as if they had typed it.'
+      ].filter(Boolean).join('\n');
+      if (this.agent.pumping) await this.send('⏳ I am mid-task; this voice message will be handled at the next step.', chatId).catch(() => {});
+      this.agent.enqueue(prompt, 'telegram', { chatId });
+    } catch (err) {
+      this.agent.emit('log', { level: 'warn', text: 'Telegram voice: ' + err.message });
+      await this.send('Could not transcribe that voice note: ' + err.message, chatId).catch(() => {});
+    }
   }
 
   async handleAttachment(msg, chatId) {

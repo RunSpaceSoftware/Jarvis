@@ -12,6 +12,7 @@ import { allowedCommands } from './tools.mjs';
 import { listApprovals, resolveApproval, answerQuestion } from './approvals.mjs';
 import { loadToken, allowedHostSet, originProblem, tokenOk, linkTokenOk, sessionCookie } from './auth.mjs';
 import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
+import { transcribeAudio, MAX_TRANSCRIBE_BYTES } from './transcribe.mjs';
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const TTS_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'edge-tts-stream.py');
@@ -91,7 +92,7 @@ function synthesizeSpeech(text, voice) {
   });
 }
 
-async function readRaw(req, max = 4_000_000) {
+async function readBuffer(req, max = 4_000_000) {
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
@@ -99,7 +100,11 @@ async function readRaw(req, max = 4_000_000) {
     if (size > max) throw new Error('Request body too large');
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
+}
+
+async function readRaw(req, max = 4_000_000) {
+  return (await readBuffer(req, max)).toString('utf8');
 }
 
 async function readJson(req) {
@@ -262,6 +267,27 @@ async function api(req, res, url) {
       sendJson(res, 503, { ok: false, error: 'Neural voice unavailable: ' + err.message });
     }
     return;
+  }
+
+  if (url.pathname === '/api/transcribe' && method === 'POST') {
+    const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!/^audio\//.test(type) && type !== 'application/octet-stream') {
+      return sendJson(res, 415, { ok: false, error: 'Send the audio as audio/*' });
+    }
+    let buffer;
+    try {
+      buffer = await readBuffer(req, MAX_TRANSCRIBE_BYTES);
+    } catch (err) {
+      const tooLarge = /too large/i.test(err.message);
+      return sendJson(res, tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'Audio clip is larger than 25 MB' : err.message });
+    }
+    if (!buffer.length) return sendJson(res, 400, { ok: false, error: 'Audio clip is empty' });
+    try {
+      const result = await transcribeAudio(cfg, buffer, { mimeType: type });
+      return sendJson(res, 200, { ok: true, ...result });
+    } catch (err) {
+      return sendJson(res, 503, { ok: false, error: 'Transcription unavailable: ' + err.message });
+    }
   }
 
   if (url.pathname === '/api/chat' && method === 'POST') {
@@ -480,6 +506,7 @@ async function api(req, res, url) {
     const body = await readJson(req);
     const writes = [
       ['modelKey', 'model_key.txt'],
+      ['transcribeKey', 'transcribe_key.txt'],
       ['telegramToken', 'telegram_token.txt'],
       ['discordToken', 'discord_token.txt']
     ];

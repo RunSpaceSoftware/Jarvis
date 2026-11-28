@@ -500,7 +500,7 @@ export class Agent {
       '- Message the user on Telegram only for meaningful progress, blockers, or completed missions. Do not spam.',
       '- Incoming Telegram images/documents are saved under telegram-inbox in the workspace. Use see_image for images and read_document for documents. Use send_telegram_file only when the user asks for a file.',
       '- Final answers: tight, concrete, no filler. Report what you did, what you found, and what is next.',
-      '- When speaking by voice, avoid long code blocks and markdown tables.',
+      '- Voice replies are spoken from your final answer. Lead with a short prose summary, then put code, commands, logs, URLs and tables after it; never rely on code being read aloud.',
       '- Never read, print or transmit secrets/ or API keys. If a task needs a secret, ask the user to provide it through Settings.',
       '',
       '## Missions',

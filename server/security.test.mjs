@@ -6,6 +6,7 @@ import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestio
 import { executeTool } from './tools.mjs';
 import { mergeConfig, isLocalBase } from './config.mjs';
 import { normaliseAutomationInput, describeAutomation, automationPrompt, newWebhookToken } from './automations.mjs';
+import { transcribeAudio } from './transcribe.mjs';
 
 test('isPrivateAddress blocks loopback, private, link-local and mapped forms', () => {
   for (const a of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
@@ -45,9 +46,41 @@ test('originProblem: host, origin, fetch-site and content-type rules', () => {
   assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'sec-fetch-site': 'cross-site' }), api, hosts)?.status, 403);
   assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'text/plain' }, 'POST'), api, hosts)?.status, 415);
   assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'application/json' }, 'POST'), api, hosts), null);
+  const transcribe = new URL('http://localhost/api/transcribe');
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'audio/webm' }, 'POST'), transcribe, hosts), null);
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'audio/webm' }, 'POST'), api, hosts)?.status, 415);
   const tunnel = allowedHostSet({ server: { host: '127.0.0.1', allowedHosts: ['jarvis.example.com'] } }, 8787);
   assert.equal(originProblem(req({ host: 'jarvis.example.com' }), api, tunnel), null);
   assert.equal(originProblem(req({ host: 'jarvis.example.com:8787' }), api, tunnel), null);
+});
+
+
+test('transcribeAudio posts the clip as multipart and returns text', async () => {
+  const http = await import('node:http');
+  let seen;
+  const srv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen = { type: req.headers['content-type'], body: Buffer.concat(chunks).toString('latin1') };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ text: ' hello ' }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const cfg = { model: { baseUrl: 'http://localhost:11434/v1' }, voice: { transcribeBaseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', transcribeModel: 'test-model', language: 'en' } };
+    const out = await transcribeAudio(cfg, Buffer.from('fake-audio'), { mimeType: 'audio/webm' });
+    assert.equal(out.text, 'hello');
+    assert.equal(out.model, 'test-model');
+    assert.match(seen.type, /^multipart\/form-data; boundary=/);
+    assert.match(seen.body, /name="model"/);
+    assert.match(seen.body, /test-model/);
+    assert.match(seen.body, /name="file"/);
+  } finally { srv.close(); }
+});
+
+test('local Whisper validates its model before starting Python', async () => {
+  const cfg = { voice: { transcribeEngine: 'local', localModel: 'bad model', language: 'en' } };
+  await assert.rejects(transcribeAudio(cfg, Buffer.from('fake-audio')), /model names/);
 });
 
 test('token is accepted from cookie, header or bearer only', () => {

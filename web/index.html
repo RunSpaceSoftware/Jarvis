@@ -245,6 +245,12 @@
           <p class="micro">You can also drop a key file at <code id="keyPath">secrets/model_key.txt</code> and press save with the field empty.</p>
         </div>
         <div class="panel">
+          <div class="panel-head"><span>TRANSCRIPTION KEY</span><span id="sttKeyStatus" class="tag">missing</span></div>
+          <p class="micro">Used for cloud voice input and Telegram voice notes. Ignored when Local Whisper is selected. The default OpenAI endpoint needs its own key; the chat key is not reused unless both use the same base URL.</p>
+          <label class="field"><span>Paste transcription key (stored in secrets/transcribe_key.txt)</span><input id="secretTranscribeKey" type="password" autocomplete="off" placeholder="sk-…"/></label>
+          <button class="btn primary" id="saveTranscribeKey">Save transcription key</button>
+        </div>
+        <div class="panel">
           <div class="panel-head"><span>AGENT & AUTONOMY</span></div>
           <label class="switch wide"><input type="checkbox" id="cfgAutopilot"/><span class="track"></span>Autopilot — keep working on missions in the background</label>
           <div class="field-row">
@@ -276,14 +282,25 @@
           <label class="switch wide"><input type="checkbox" id="cfgTgVoice"/><span class="track"></span>Send one voice note with periodic updates (throttled to update interval; needs <code>pip install edge-tts</code>)</label>
           <div class="btn-row"><button class="btn primary" id="saveTelegram">Save token</button><button class="btn ghost" id="telegramTest">Send test</button></div>
           <p class="micro" id="tgPairHint">Pair from the phone: send <code>/pair &lt;code&gt;</code> to your bot.</p>
+          <p class="micro">Incoming voice notes are transcribed automatically using the Voice settings.</p>
         </div>
         <div class="panel">
           <div class="panel-head"><span>VOICE</span></div>
           <label class="field"><span>Wake word</span><input id="cfgWakeWord"/></label>
+          <label class="field"><span>Transcription engine</span><select id="cfgSttEngine"><option value="api">Cloud / OpenAI-compatible API</option><option value="local">Local Whisper (faster-whisper)</option></select></label>
+          <div class="field-row">
+            <label class="field"><span>API transcription model</span><input id="cfgSttModel" list="sttModels" placeholder="gpt-4o-mini-transcribe"/></label>
+            <label class="field"><span>Language</span><input id="cfgSttLang" placeholder="en"/></label>
+          </div>
+          <datalist id="sttModels"><option value="gpt-4o-mini-transcribe"></option><option value="gpt-4o-transcribe"></option><option value="whisper-1"></option><option value="whisper-large-v3-turbo"></option></datalist>
+          <label class="field"><span>API transcription base URL</span><input id="cfgSttBase" placeholder="https://api.openai.com/v1"/></label>
+          <label class="field"><span>Local Whisper model</span><input id="cfgLocalModel" list="localWhisperModels" placeholder="base.en"/></label>
+          <datalist id="localWhisperModels"><option value="tiny.en"></option><option value="base.en"></option><option value="small.en"></option><option value="medium.en"></option><option value="base"></option><option value="small"></option><option value="large-v3"></option></datalist>
+          <p class="micro">Local Whisper needs <code>python -m pip install faster-whisper</code>; the first run downloads the model. <code>.en</code> models are English-only; use <code>base</code>, <code>small</code> or <code>large-v3</code> for other languages. The API fields are ignored in Local mode.</p>
           <label class="field"><span>Spoken voice</span><select id="cfgVoice"><option value="">Auto — best natural voice available</option></select></label>
           <div class="btn-row"><button class="btn ghost" id="voicePreview">Test voice</button></div>
           <label class="switch wide"><input type="checkbox" id="cfgAutoSpeak"/><span class="track"></span>Speak replies by default</label>
-          <p class="micro">Neural voices use <code>edge-tts</code>; browser voices are the fallback. Auto tries the British Ryan voice first, then the best installed browser voice. Speech recognition uses the browser engine (Chrome/Edge); wake-word listening runs locally in this tab and needs the tab open. Telegram voice notes also use <code>edge-tts</code>.</p>
+          <p class="micro">Speech is recorded in the browser and transcribed by the selected engine; no browser speech engine is used. Cloud mode defaults to <code>gpt-4o-mini-transcribe</code> on OpenAI; Groq works too with <code>https://api.groq.com/openai/v1</code> and <code>whisper-large-v3-turbo</code>. Wake-word listening sends each spoken phrase for transcription and needs this tab open. Telegram voice notes use the same engine. Spoken replies use <code>edge-tts</code>, with the browser voice as fallback.</p>
         </div>
         <div class="panel">
           <div class="panel-head"><span>SYSTEM</span></div>
