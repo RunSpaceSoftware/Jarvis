@@ -4,6 +4,11 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const state = {
   config: null,
   approvals: [],
+  audit: [],
+  spend: [],
+  spendTotals: null,
+  checkpoints: [],
+  grants: { session: [], always: [] },
   agent: { mode: 'idle', goals: [], mcp: [], skills: [], telegram: { state: 'off' }, uptime: 0 },
   goals: [],
   automations: [],
@@ -26,10 +31,22 @@ const state = {
   ttsWarned: false,
   ttsError: '',
   speechSeq: 0,
-  rec: null,
+  voiceLeader: false,
+  lastSpoken: '',
+  lastSpokenAt: 0,
   recMode: 'command',
   armedUntil: 0,
-  voiceSupported: false
+  voiceSupported: false,
+  voiceStream: null,
+  audioCtx: null,
+  micSource: null,
+  voiceSink: null,
+  analyser: null,
+  capture: null,
+  recorder: null,
+  voiceGen: 0,
+  starting: false,
+  voiceStatus: ''
 };
 
 const VIEW_META = {
@@ -37,6 +54,7 @@ const VIEW_META = {
   missions: ['Missions', 'AUTONOMOUS GOALS'],
   automation: ['Automation', 'SCHEDULES & WEBHOOKS'],
   memory: ['Memory', 'LONG-TERM CONTEXT'],
+  audit: ['Audit & Spend', 'TRACE, COST & UNDO'],
   skills: ['Skills', 'PROCEDURAL KNOWLEDGE'],
   mcp: ['MCP Servers', 'EXTERNAL TOOLS'],
   settings: ['Settings', 'SYSTEM CONFIGURATION']
@@ -288,7 +306,7 @@ function renderHud() {
   $('#telSkills').textContent = (state.skills || []).length;
   $('#telMcp').textContent = (state.mcp || []).filter((m) => m.state === 'ready').length + '/' + (state.mcp || []).length;
   $('#telQueue').textContent = a.queued || 0;
-  $('#telTokens').textContent = (a.tokens || 0).toLocaleString();
+  $('#telTokens').textContent = (a.tokens || 0).toLocaleString() + (a.cost ? ' · ' + money(a.cost) : '');
   $('#telUptime').textContent = Math.floor((a.uptime || 0) / 60) + 'm';
   const input = $('#input');
   if (input) input.placeholder = busy ? 'Steer Jarvis while it works — it reads this at its next step…' : 'Tell Jarvis what to do…';
@@ -375,6 +393,27 @@ function handleEvent(event) {
       break;
     case 'tool_start': addToolChip(event); break;
     case 'tool_end': finishToolChip(event); break;
+    case 'spend': {
+      const row = {
+        ...event,
+        prompt_tokens: event.prompt_tokens ?? event.promptTokens ?? 0,
+        completion_tokens: event.completion_tokens ?? event.completionTokens ?? 0,
+        total_tokens: event.total_tokens ?? event.totalTokens ?? 0,
+        goal_id: event.goal_id ?? event.goalId ?? null
+      };
+      state.spend = [row, ...(state.spend || [])].slice(0, 100);
+      if (state.agent) {
+        state.agent.tokens = event.turnTokens ?? state.agent.tokens;
+        state.agent.cost = event.turnCost ?? state.agent.cost;
+      }
+      if (state.view === 'audit') { renderSpend(); refreshAudit().catch(() => {}); }
+      renderHud();
+      break;
+    }
+    case 'budget':
+      toast(event.text || 'Budget stop', true);
+      if (state.view === 'audit') refreshAudit().catch(() => {});
+      break;
     case 'turn_start': state.lastAssistant = ''; break;
     case 'turn_end':
       finalizeStream('');
@@ -453,6 +492,8 @@ function handleEvent(event) {
           kind: event.kind || 'approval',
           tool: event.tool,
           summary: event.summary,
+          scope: event.scope,
+          scopeLabel: event.scopeLabel,
           options: event.options || [],
           expiresAt: event.expiresAt
         });
@@ -480,10 +521,11 @@ function renderApprovals() {
           options.length ? '<div class="approval-options">' + options.map((option, index) => '<button class="btn" type="button" data-answer-option="' + index + '">' + escapeHtml(option) + '</button>').join('') + '</div>' : '',
           '<div class="answer-row"><input class="answer-input" data-answer-input maxlength="2000" placeholder="Type your answer..." autocomplete="off"><button class="btn primary" type="button" data-answer-submit>Send</button></div>'
         ].join('')
-      : '<div class="btn-row"><button class="btn primary" type="button" data-approval="approve">Approve</button><button class="btn danger" type="button" data-approval="deny">Deny</button></div>';
+      : '<div class="btn-row"><button class="btn primary" type="button" data-approval="approve" data-scope="once">Once</button><button class="btn" type="button" data-approval="approve" data-scope="session">This session</button><button class="btn" type="button" data-approval="approve" data-scope="always">Always</button><button class="btn danger" type="button" data-approval="deny" data-scope="deny">Deny</button></div>';
     return [
       '<div class="approval" data-id="' + id + '">',
       '<div class="approval-head"><b>' + (question ? 'Jarvis asks' : 'Approval needed') + '</b><span>' + escapeHtml(question ? '#' + id : a.tool) + '</span></div>',
+      a.scopeLabel ? '<div class="approval-scope">Allow for: ' + escapeHtml(a.scopeLabel) + '</div>' : '',
       '<div class="approval-body">' + escapeHtml(a.summary) + '</div>',
       actions,
       '</div>'
@@ -507,8 +549,12 @@ document.addEventListener('click', async (e) => {
     const id = Number(btn.closest('.approval')?.dataset.id);
     if (!id) return;
     btn.disabled = true;
-    try { await api('/api/approvals/' + id + '/' + btn.dataset.approval, { method: 'POST' }); }
-    catch (err) { btn.disabled = false; toast(err.message, true); }
+    try {
+      await api('/api/approvals/' + id + '/' + btn.dataset.approval, {
+        method: 'POST',
+        body: btn.dataset.approval === 'approve' ? { scope: btn.dataset.scope || 'once' } : {}
+      });
+    } catch (err) { btn.disabled = false; toast(err.message, true); }
     return;
   }
   const option = e.target.closest?.('[data-answer-option]');
@@ -810,6 +856,150 @@ function renderSystem() {
   $('#sysSkills').textContent = (state.skills || []).length;
 }
 
+function money(value) {
+  const n = Number(value) || 0;
+  return '$' + n.toFixed(n > 0 && n < 0.01 ? 6 : 4);
+}
+
+function shortTime(ts) {
+  try { return new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+  catch { return '—'; }
+}
+
+function renderSpendStats() {
+  const el = $('#spendStats');
+  if (!el) return;
+  const totals = state.spendTotals || { calls: 0, tokens: 0, cost: 0, promptTokens: 0, completionTokens: 0 };
+  const a = state.config?.agent || {};
+  const budgetBits = [];
+  if (Number(a.turnTokenBudget) > 0) budgetBits.push('turn ' + Number(a.turnTokenBudget).toLocaleString() + ' tok');
+  if (Number(a.missionTokenBudget) > 0) budgetBits.push('mission ' + Number(a.missionTokenBudget).toLocaleString() + ' tok');
+  if (Number(a.turnCostBudget) > 0) budgetBits.push('turn ' + money(a.turnCostBudget));
+  if (Number(a.missionCostBudget) > 0) budgetBits.push('mission ' + money(a.missionCostBudget));
+  el.innerHTML = [
+    '<div class="audit-stat"><span>Calls</span><b>' + Number(totals.calls || 0).toLocaleString() + '</b><small>model requests</small></div>',
+    '<div class="audit-stat"><span>Tokens</span><b>' + Number(totals.tokens || 0).toLocaleString() + '</b><small>' + Number(totals.promptTokens || 0).toLocaleString() + ' in · ' + Number(totals.completionTokens || 0).toLocaleString() + ' out</small></div>',
+    '<div class="audit-stat"><span>Estimated cost</span><b>' + money(totals.cost) + '</b><small>using configured prices</small></div>',
+    '<div class="audit-stat"><span>Budgets</span><b>' + (budgetBits.length ? 'on' : 'off') + '</b><small>' + escapeHtml(budgetBits.join(' · ') || 'No hard stop') + '</small></div>'
+  ].join('');
+}
+
+function renderSpend() {
+  const el = $('#spendList');
+  if (!el) return;
+  const rows = state.spend || [];
+  $('#spendCount').textContent = String(rows.length);
+  el.innerHTML = rows.length ? rows.map((r) => {
+    const bits = [];
+    if (Number(r.prompt_tokens)) bits.push(Number(r.prompt_tokens).toLocaleString() + ' in');
+    if (Number(r.completion_tokens)) bits.push(Number(r.completion_tokens).toLocaleString() + ' out');
+    return [
+      '<div class="audit-row">',
+      '<span class="when">' + escapeHtml(shortTime(r.at)) + '</span>',
+      '<span class="kind">' + escapeHtml(r.model || 'model') + '</span>',
+      '<span class="what">' + escapeHtml(r.note || 'model call') + (bits.length ? ' <small>' + escapeHtml(bits.join(' · ')) + '</small>' : '') + (r.goal_id ? ' <small>mission #' + Number(r.goal_id) + '</small>' : '') + '</span>',
+      '<span class="amount">' + Number(r.total_tokens || 0).toLocaleString() + ' tok<br>' + money(r.cost) + '</span>',
+      '</div>'
+    ].join('');
+  }).join('') : '<div class="audit-empty">No model spend recorded yet.</div>';
+}
+
+function renderAuditList() {
+  const el = $('#auditList');
+  if (!el) return;
+  const rows = state.audit || [];
+  $('#auditCount').textContent = String(rows.length);
+  el.innerHTML = rows.length ? rows.map((a) => {
+    const detail = String(a.detail || '').replace(/\s+/g, ' ').trim();
+    return [
+      '<div class="audit-row">',
+      '<span class="when">' + escapeHtml(shortTime(a.at)) + '</span>',
+      '<span class="kind">' + escapeHtml(a.action || 'event') + '</span>',
+      '<span class="what">' + escapeHtml(a.target || '—') + (detail ? ' <small>' + escapeHtml(detail.slice(0, 150)) + '</small>' : '') + '</span>',
+      '<span class="amount">' + escapeHtml(a.status || 'ok') + '</span>',
+      '</div>'
+    ].join('');
+  }).join('') : '<div class="audit-empty">No audit records yet.</div>';
+}
+
+function renderCheckpoints() {
+  const el = $('#checkpointList');
+  if (!el) return;
+  const rows = state.checkpoints || [];
+  $('#checkpointCount').textContent = String(rows.length);
+  el.innerHTML = rows.length ? rows.map((c) => [
+    '<div class="checkpoint" data-cp="' + Number(c.id) + '">',
+    '<div class="checkpoint-head"><b>' + escapeHtml(c.rel || c.path) + '</b><div class="checkpoint-actions">',
+    c.undone ? '<span class="tag">undone</span>' : '<button class="mini" type="button" data-cp-diff="' + Number(c.id) + '">Diff</button><button class="mini" type="button" data-cp-undo="' + Number(c.id) + '">Undo</button>',
+    '</div></div>',
+    '<div class="checkpoint-meta">#' + Number(c.id) + ' · ' + escapeHtml(c.tool) + ' · ' + escapeHtml(shortTime(c.at)) + (c.created ? ' · created' : '') + '</div>',
+    '</div>'
+  ].join('')).join('') : '<div class="audit-empty">No file checkpoints yet. Jarvis snapshots files before write_file and edit_file.</div>';
+}
+
+function diffHtml(diff) {
+  const lines = ['<span class="ctx">@@ line ' + Number(diff.startLine || 1) + ' @@</span>'];
+  for (const line of diff.removed || []) lines.push('<span class="del">- ' + escapeHtml(line) + '</span>');
+  for (const line of diff.added || []) lines.push('<span class="add">+ ' + escapeHtml(line) + '</span>');
+  if (diff.truncated) lines.push('<span class="ctx">… diff truncated</span>');
+  return '<pre class="diff">' + lines.join('') + '</pre>';
+}
+
+async function refreshAudit() {
+  const [audit, spend, checkpoints] = await Promise.all([
+    api('/api/audit?limit=250'),
+    api('/api/spend?limit=100'),
+    api('/api/checkpoints')
+  ]);
+  state.audit = audit.audit || [];
+  state.spend = spend.spend || [];
+  state.spendTotals = spend.totals || null;
+  state.checkpoints = checkpoints.checkpoints || [];
+  renderSpendStats();
+  renderSpend();
+  renderAuditList();
+  renderCheckpoints();
+  refreshGrants().catch(() => {});
+}
+
+async function refreshGrants() {
+  try {
+    const data = await api('/api/approvals/grants');
+    state.grants = { session: data.session || [], always: data.always || [] };
+    const el = $('#grantCount');
+    if (el) el.textContent = String(state.grants.session.length + state.grants.always.length);
+  } catch {}
+}
+
+async function showCheckpointDiff(id) {
+  const card = $('.checkpoint[data-cp="' + Number(id) + '"]');
+  if (!card) return;
+  const existing = card.querySelector('.diff');
+  if (existing) { existing.remove(); return; }
+  try {
+    const data = await api('/api/checkpoints/' + Number(id));
+    card.insertAdjacentHTML('beforeend', diffHtml(data.checkpoint.diff || {}));
+  } catch (err) { toast(err.message, true); }
+}
+
+async function undoCheckpointFromUi(id) {
+  if (!window.confirm('Restore this file to its state before checkpoint #' + Number(id) + '?')) return;
+  try {
+    const data = await api('/api/checkpoints/' + Number(id) + '/undo', { method: 'POST' });
+    toast('Restored ' + (data.rel || 'file'));
+    await refreshAudit();
+  } catch (err) { toast(err.message, true); }
+}
+
+function downloadUrl(url) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function hydrateSettings() {
   const c = state.config;
   if (!c) return;
@@ -823,11 +1013,23 @@ function hydrateSettings() {
   val('#cfgInterval', c.agent.autonomyIntervalSec);
   val('#cfgSteps', c.agent.maxStepsPerTurn);
   val('#cfgMaxRuns', c.agent.maxGoalRuns);
+  val('#cfgTurnTokens', c.agent.turnTokenBudget || 0);
+  val('#cfgMissionTokens', c.agent.missionTokenBudget || 0);
+  val('#cfgTurnCost', c.agent.turnCostBudget || 0);
+  val('#cfgMissionCost', c.agent.missionCostBudget || 0);
+  val('#cfgInputPrice', c.model.inputPricePerMTok || 0);
+  val('#cfgOutputPrice', c.model.outputPricePerMTok || 0);
   val('#cfgUser', c.user);
   val('#cfgWorkspace', c.safety.workspace);
   val('#cfgAllowed', (c.safety.allowedCommands || []).join('\n'));
   val('#cfgTgMinutes', c.telegram.updateMinutes);
   val('#cfgWakeWord', c.voice.wakeWord);
+  const sttEngine = String(c.voice.transcribeEngine || 'api').toLowerCase();
+  val('#cfgSttEngine', sttEngine === 'local' ? 'local' : 'api');
+  val('#cfgSttModel', c.voice.transcribeModel || 'gpt-4o-mini-transcribe');
+  val('#cfgSttBase', c.voice.transcribeBaseUrl || 'https://api.openai.com/v1');
+  val('#cfgLocalModel', c.voice.localModel || 'base.en');
+  val('#cfgSttLang', c.voice.language || 'en');
   $('#cfgAutopilot').checked = Boolean(c.agent.autopilot);
   $('#cfgShell').checked = Boolean(c.safety.allowShell);
   $('#cfgApproveShell').checked = Boolean(c.safety.approveShell);
@@ -841,6 +1043,20 @@ function hydrateSettings() {
   $('#keyPath').textContent = c.paths?.keyFile || 'secrets/model_key.txt';
   $('#keyStatus').textContent = c.secrets.modelKey ? 'stored' : 'missing';
   $('#keyStatus').className = 'tag ' + (c.secrets.modelKey ? '' : 'warn');
+  const sttKey = $('#sttKeyStatus');
+  if (sttKey) {
+    if (sttEngine === 'local') {
+      sttKey.textContent = 'not needed';
+      sttKey.className = 'tag';
+    } else {
+      const sttBase = String(c.voice.transcribeBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      const chatBase = String(c.model.baseUrl || '').replace(/\/+$/, '');
+      const sttState = c.secrets.transcribeKey ? 'stored'
+        : (sttBase === chatBase && c.secrets.modelKey ? 'chat key' : (localSttBase(sttBase) ? 'not needed' : 'missing'));
+      sttKey.textContent = sttState;
+      sttKey.className = 'tag ' + (sttState === 'missing' ? 'warn' : '');
+    }
+  }
   $('#modelConfigured').textContent = c.model.configured ? 'ready' : 'no key';
   $('#modelConfigured').className = 'tag ' + (c.model.configured ? '' : 'warn');
   const tg = state.agent.telegram || {};
@@ -849,6 +1065,7 @@ function hydrateSettings() {
   $('#tgPairCode').value = tg.pairCode || '—';
   $('#tgPairHint').innerHTML = tg.paired ? 'Paired with chat ' + escapeHtml(tg.chatId || '') + '. Reply on Telegram any time to steer.' : 'On your phone, open the bot and send <code>/pair ' + escapeHtml(tg.pairCode || '______') + '</code>';
   $('#composerNote').textContent = c.model.configured ? '' : 'No model key — add one in Settings';
+  refreshGrants().catch(() => {});
   renderSystem();
 }
 
@@ -870,16 +1087,22 @@ async function saveSettings() {
       temperature: Math.max(0, Math.min(2, num('#cfgTemp', fallback.model.temperature ?? 0.6))),
       maxTokens: num('#cfgMaxTokens', fallback.model.maxTokens ?? 4096, 64),
       contextMessages: num('#cfgContext', fallback.model.contextMessages ?? 40, 6),
-      compactAfter: num('#cfgCompact', fallback.model.compactAfter ?? 60, 20)
+      compactAfter: num('#cfgCompact', fallback.model.compactAfter ?? 60, 20),
+      inputPricePerMTok: num('#cfgInputPrice', fallback.model.inputPricePerMTok ?? 0, 0),
+      outputPricePerMTok: num('#cfgOutputPrice', fallback.model.outputPricePerMTok ?? 0, 0)
     },
     agent: {
       autopilot: $('#cfgAutopilot').checked,
       autonomyIntervalSec: num('#cfgInterval', fallback.agent.autonomyIntervalSec ?? 180, 30),
       maxStepsPerTurn: num('#cfgSteps', fallback.agent.maxStepsPerTurn ?? 30, 1),
-      maxGoalRuns: num('#cfgMaxRuns', fallback.agent.maxGoalRuns ?? 200, 1)
+      maxGoalRuns: num('#cfgMaxRuns', fallback.agent.maxGoalRuns ?? 200, 1),
+      turnTokenBudget: num('#cfgTurnTokens', fallback.agent.turnTokenBudget ?? 0, 0),
+      missionTokenBudget: num('#cfgMissionTokens', fallback.agent.missionTokenBudget ?? 0, 0),
+      turnCostBudget: num('#cfgTurnCost', fallback.agent.turnCostBudget ?? 0, 0),
+      missionCostBudget: num('#cfgMissionCost', fallback.agent.missionCostBudget ?? 0, 0)
     },
     telegram: { enabled: $('#cfgTgEnabled').checked, updateMinutes: num('#cfgTgMinutes', fallback.telegram.updateMinutes ?? 3, 0), voiceReplies: $('#cfgTgVoice').checked },
-    voice: { wakeWord: $('#cfgWakeWord').value.trim() || 'jarvis', autoSpeak: $('#cfgAutoSpeak').checked, name: $('#cfgVoice').value },
+    voice: { wakeWord: $('#cfgWakeWord').value.trim() || 'jarvis', autoSpeak: $('#cfgAutoSpeak').checked, name: $('#cfgVoice').value, transcribeEngine: $('#cfgSttEngine').value, transcribeModel: $('#cfgSttModel').value.trim() || 'gpt-4o-mini-transcribe', transcribeBaseUrl: $('#cfgSttBase').value.trim() || 'https://api.openai.com/v1', localModel: $('#cfgLocalModel').value.trim() || 'base.en', language: $('#cfgSttLang').value.trim() || 'en' },
     safety: {
       workspace,
       allowShell: $('#cfgShell').checked,
@@ -913,6 +1136,18 @@ async function saveModelKey() {
   } catch (err) { toast(err.message, true); }
 }
 
+async function saveTranscribeKey() {
+  const value = $('#secretTranscribeKey').value.trim();
+  if (!value) return toast('Paste a transcription key first', true);
+  try {
+    const res = await api('/api/secrets', { method: 'POST', body: { transcribeKey: value } });
+    state.config = res.config;
+    $('#secretTranscribeKey').value = '';
+    hydrateSettings();
+    toast('Transcription key saved');
+  } catch (err) { toast(err.message, true); }
+}
+
 async function saveTelegram() {
   const token = $('#secretTelegram').value.trim();
   try {
@@ -940,72 +1175,316 @@ async function refreshMcp() {
   } catch (err) { toast(err.message, true); }
 }
 
+function setVoiceState(text) {
+  state.voiceStatus = String(text || '');
+  const el = $('#voiceState');
+  if (el) el.textContent = state.voiceStatus;
+}
+
 function updateVoiceUi() {
   const mic = $('#micBtn');
   const rail = $('#railVoice');
   if (!mic) return;
   mic.disabled = !state.voiceSupported;
-  mic.title = state.voiceSupported ? 'Push to talk' : 'Speech recognition needs Chrome or Edge';
+  mic.title = state.voiceSupported ? (state.listening ? 'Stop listening' : 'Push to talk') : 'Voice input needs microphone recording support';
   mic.classList.toggle('live', state.listening && state.recMode === 'command');
-  rail.classList.toggle('live', state.listening);
-  $('#wakeToggle').checked = state.wake;
-  $('#speakToggle').checked = state.speak;
+  if (rail) rail.classList.toggle('live', state.listening);
+  const wakeToggle = $('#wakeToggle');
+  if (wakeToggle) wakeToggle.checked = state.wake;
+  const speakToggle = $('#speakToggle');
+  if (speakToggle) speakToggle.checked = state.speak;
   const word = state.config?.voice?.wakeWord || 'jarvis';
-  $('#wakeWord').textContent = word;
-  if (!state.listening) $('#voiceState').textContent = '';
+  const wakeWord = $('#wakeWord');
+  if (wakeWord) wakeWord.textContent = word;
+  setVoiceState(state.voiceStatus);
 }
 
 function initVoice() {
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
-    state.voiceSupported = false;
-    updateVoiceUi();
-    return;
-  }
-  state.voiceSupported = true;
-  const rec = new SR();
-  rec.lang = 'en-US';
-  rec.interimResults = true;
-  rec.continuous = false;
-  rec.onstart = () => { state.listening = true; updateVoiceUi(); renderHud(); };
-  rec.onend = () => {
-    const restart = state.wake && state.recMode === 'wake';
-    state.listening = false;
-    updateVoiceUi();
-    renderHud();
-    if (restart) setTimeout(() => { if (state.wake && state.recMode === 'wake' && !state.listening) startRecognition('wake'); }, 500);
-  };
-  rec.onerror = (e) => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-      state.wake = false;
-      toast('Microphone permission was denied', true);
-    } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
-      toast('Speech error: ' + e.error, true);
-    }
-    updateVoiceUi();
-  };
-  rec.onresult = onSpeech;
-  state.rec = rec;
+  state.voiceSupported = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder && (window.AudioContext || window.webkitAudioContext));
   updateVoiceUi();
 }
 
-function onSpeech(event) {
-  let finalText = '';
-  let interim = '';
-  for (let i = event.resultIndex; i < event.results.length; i++) {
-    const piece = event.results[i][0]?.transcript || '';
-    if (event.results[i].isFinal) finalText += piece + ' ';
-    else interim += piece + ' ';
+function claimVoiceLeader() {
+  // Several Jarvis tabs receive the same turn_end; only one should speak.
+  if (!navigator.locks?.request) { state.voiceLeader = true; return; }
+  try {
+    navigator.locks.request('jarvis-voice-leader', { mode: 'exclusive' }, async () => {
+      state.voiceLeader = true;
+      await new Promise(() => {}); // held until this tab closes
+    }).catch(() => { state.voiceLeader = true; });
+  } catch {
+    state.voiceLeader = true;
   }
-  if (interim.trim()) $('#voiceState').textContent = '“' + interim.trim().slice(0, 70) + '”';
-  const text = finalText.trim();
-  if (!text) return;
-  $('#voiceState').textContent = '';
-  if (state.recMode === 'wake') handleWakePhrase(text);
-  else {
-    stopRecognition();
-    sendMessage(text);
+}
+
+function localSttBase(base) {
+  return /^https?:\/\/(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(String(base || ''));
+}
+
+function transcriptionReady() {
+  if (String(state.config?.voice?.transcribeEngine || 'api').toLowerCase() === 'local') return true;
+  const base = String(state.config?.voice?.transcribeBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const chat = String(state.config?.model?.baseUrl || '').replace(/\/+$/, '');
+  if (state.config?.secrets?.transcribeKey) return true;
+  if (base === chat && state.config?.secrets?.modelKey) return true;
+  return localSttBase(base);
+}
+
+function audioMime() {
+  const M = window.MediaRecorder;
+  if (!M?.isTypeSupported) return '';
+  return ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find((t) => M.isTypeSupported(t)) || '';
+}
+
+async function ensureMic() {
+  if (state.voiceStream?.active && state.analyser) return;
+  releaseMic();
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot record audio.');
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) { stream.getTracks().forEach((t) => t.stop()); throw new Error('This browser cannot analyse audio.'); }
+  const ctx = state.audioCtx && state.audioCtx.state !== 'closed' ? state.audioCtx : new Ctx();
+  state.audioCtx = ctx;
+  if (ctx.state === 'suspended') await ctx.resume();
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = 0.35;
+  const sink = ctx.createGain();
+  sink.gain.value = 0;
+  source.connect(analyser);
+  source.connect(sink);
+  sink.connect(ctx.destination);
+  state.voiceStream = stream;
+  state.micSource = source;
+  state.voiceSink = sink;
+  state.analyser = analyser;
+}
+
+function releaseMic() {
+  const capture = state.capture;
+  state.capture = null;
+  try { capture?.stop('cancelled'); } catch {}
+  try { state.voiceStream?.getTracks().forEach((t) => t.stop()); } catch {}
+  try { state.micSource?.disconnect(); } catch {}
+  try { state.voiceSink?.disconnect(); } catch {}
+  state.voiceStream = null;
+  state.micSource = null;
+  state.voiceSink = null;
+  state.analyser = null;
+  state.recorder = null;
+}
+
+function recordUtterance(mode) {
+  const analyser = state.analyser;
+  const stream = state.voiceStream;
+  if (!analyser || !stream) return Promise.resolve({ reason: 'error', error: new Error('Microphone is not ready') });
+  const mime = audioMime();
+  return new Promise((resolve) => {
+    let rec;
+    try { rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+    catch (err) { resolve({ reason: 'error', error: err }); return; }
+    const chunks = [];
+    const sample = new Float32Array(analyser.fftSize);
+    let settled = false;
+    let stopping = false;
+    let reason = '';
+    let heard = false;
+    let hits = 0;
+    let speechAt = 0;
+    let quietAt = 0;
+    let raf = 0;
+    let guard = 0;
+    const started = performance.now();
+    const api = { stop: (why = 'cancelled') => stop(why) };
+    function finalize() {
+      if (settled) return;
+      settled = true;
+      cancelAnimationFrame(raf);
+      clearTimeout(guard);
+      if (state.capture === api) state.capture = null;
+      if (state.recorder === rec) state.recorder = null;
+      resolve({ blob: new Blob(chunks, { type: rec.mimeType || mime || 'audio/webm' }), heard, reason });
+    }
+    function stop(why = 'cancelled') {
+      if (settled || stopping) return;
+      stopping = true;
+      reason = why;
+      cancelAnimationFrame(raf);
+      clearTimeout(guard);
+      if (rec.state === 'inactive') finalize();
+      else {
+        try { rec.stop(); } catch { finalize(); }
+        setTimeout(() => { if (!settled) finalize(); }, 1200);
+      }
+    }
+    state.capture = api;
+    state.recorder = rec;
+    rec.ondataavailable = (event) => { if (event.data?.size) chunks.push(event.data); };
+    rec.onstop = finalize;
+    rec.onerror = () => stop('error');
+    try { rec.start(200); }
+    catch (err) {
+      if (state.capture === api) state.capture = null;
+      if (state.recorder === rec) state.recorder = null;
+      resolve({ reason: 'error', error: err });
+      return;
+    }
+    function tick() {
+      if (settled || stopping) return;
+      if (state.speaking) { stop('speaking'); return; }
+      analyser.getFloatTimeDomainData(sample);
+      let sum = 0;
+      for (let i = 0; i < sample.length; i++) sum += sample[i] * sample[i];
+      const level = Math.sqrt(sum / sample.length);
+      const now = performance.now();
+      if (level > 0.015) {
+        hits++;
+        if (hits >= 3) {
+          if (!heard) { heard = true; speechAt = now; }
+          quietAt = 0;
+        }
+      } else {
+        hits = 0;
+        if (heard) {
+          if (!quietAt) quietAt = now;
+          if (now - quietAt >= 1100 && now - speechAt >= 350) { stop('silence'); return; }
+        }
+      }
+      if (now - started >= 20000) { stop('timeout'); return; }
+      if (!heard && now - started >= (mode === 'wake' ? 10000 : 9000)) { stop('no-speech'); return; }
+      raf = requestAnimationFrame(tick);
+    }
+    guard = setTimeout(() => stop('timeout'), 22500);
+    raf = requestAnimationFrame(tick);
+  });
+}
+
+async function transcribeClip(blob) {
+  const local = String(state.config?.voice?.transcribeEngine || 'api').toLowerCase() === 'local';
+  const res = await fetch('/api/transcribe', {
+    method: 'POST',
+    headers: { 'Content-Type': blob.type || 'audio/webm' },
+    body: blob,
+    signal: AbortSignal.timeout?.(local ? 305000 : 95000)
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  if (!res.ok || data.ok === false) throw new Error(data.error || ('Transcription failed (HTTP ' + res.status + ')'));
+  return String(data.text || '').trim();
+}
+
+async function startCommandCapture() {
+  const gen = ++state.voiceGen;
+  state.starting = true;
+  try {
+    await ensureMic();
+    state.starting = false;
+    if (gen !== state.voiceGen) { releaseMic(); return; }
+    if (state.speaking) stopSpeech();
+    state.wake = false;
+    state.recMode = 'command';
+    state.listening = true;
+    setVoiceState('Listening…');
+    updateVoiceUi();
+    renderHud();
+    const result = await recordUtterance('command');
+    if (gen !== state.voiceGen) return;
+    state.listening = false;
+    releaseMic();
+    updateVoiceUi();
+    renderHud();
+    if (result.reason === 'cancelled' || result.reason === 'speaking') return;
+    if (result.reason === 'error') { toast('Voice input: ' + (result.error?.message || 'Microphone failed'), true); return; }
+    if (!result.heard || !result.blob?.size) { toast('No speech detected', true); return; }
+    setVoiceState('Transcribing…');
+    const text = await transcribeClip(result.blob);
+    if (gen !== state.voiceGen) return;
+    if (!text) { toast('No speech recognized', true); return; }
+    setVoiceState('“' + text.slice(0, 70) + '”');
+    await sendMessage(text);
+  } catch (err) {
+    state.starting = false;
+    if (gen === state.voiceGen) toast('Voice input: ' + err.message, true);
+  } finally {
+    state.starting = false;
+    if (gen === state.voiceGen) {
+      state.listening = false;
+      state.recMode = null;
+      releaseMic();
+      setVoiceState('');
+      updateVoiceUi();
+      renderHud();
+    }
   }
+}
+
+async function startWake() {
+  const gen = ++state.voiceGen;
+  state.starting = true;
+  try {
+    await ensureMic();
+    state.starting = false;
+    if (gen !== state.voiceGen || !state.wake) { if (gen !== state.voiceGen) releaseMic(); return; }
+    state.recMode = 'wake';
+    state.listening = true;
+    setVoiceState('Wake word armed');
+    updateVoiceUi();
+    renderHud();
+    while (state.wake && gen === state.voiceGen) {
+      while (state.speaking && state.wake && gen === state.voiceGen) await new Promise((r) => setTimeout(r, 150));
+      if (!state.wake || gen !== state.voiceGen) break;
+      const result = await recordUtterance('wake');
+      if (!state.wake || gen !== state.voiceGen || result.reason === 'cancelled') break;
+      if (result.reason === 'error') {
+        if (gen === state.voiceGen) { state.wake = false; toast('Voice input: ' + (result.error?.message || 'Microphone failed'), true); }
+        break;
+      }
+      if (result.reason === 'speaking') continue;
+      if (!result.heard || !result.blob?.size) { await new Promise((r) => setTimeout(r, 100)); continue; }
+      setVoiceState('Transcribing…');
+      let text;
+      try { text = await transcribeClip(result.blob); }
+      catch (err) {
+        if (gen === state.voiceGen) { state.wake = false; toast('Voice input stopped: ' + err.message, true); }
+        break;
+      }
+      if (!state.wake || gen !== state.voiceGen) break;
+      if (!text) { setVoiceState('Wake word armed'); continue; }
+      setVoiceState('“' + text.slice(0, 70) + '”');
+      handleWakePhrase(text);
+      await new Promise((r) => setTimeout(r, 250));
+      if (state.wake && gen === state.voiceGen && Date.now() >= state.armedUntil) setVoiceState('Wake word armed');
+    }
+  } catch (err) {
+    state.starting = false;
+    if (gen === state.voiceGen) { state.wake = false; toast('Voice input: ' + err.message, true); }
+  } finally {
+    state.starting = false;
+    if (gen === state.voiceGen) {
+      state.listening = false;
+      state.recMode = null;
+      releaseMic();
+      setVoiceState('');
+      updateVoiceUi();
+      renderHud();
+    }
+  }
+}
+
+function stopVoice() {
+  state.voiceGen++;
+  state.wake = false;
+  state.listening = false;
+  state.recMode = null;
+  state.armedUntil = 0;
+  const capture = state.capture;
+  state.capture = null;
+  try { capture?.stop('cancelled'); } catch {}
+  releaseMic();
+  setVoiceState('');
+  updateVoiceUi();
+  renderHud();
 }
 
 function handleWakePhrase(text) {
@@ -1019,7 +1498,7 @@ function handleWakePhrase(text) {
       state.armedUntil = Date.now() + 9000;
       beep(880);
       speak('Yes?');
-      $('#voiceState').textContent = 'Listening…';
+      setVoiceState('Listening…');
     }
     return;
   }
@@ -1027,22 +1506,6 @@ function handleWakePhrase(text) {
     state.armedUntil = 0;
     sendMessage(text);
   }
-}
-
-function startRecognition(mode) {
-  if (!state.rec) { toast('Speech recognition needs Chrome or Edge', true); return; }
-  if (state.listening && state.recMode !== mode) stopRecognition();
-  state.recMode = mode;
-  state.rec.continuous = mode === 'wake';
-  try { state.rec.start(); } catch { /* already starting */ }
-}
-
-function stopRecognition() {
-  state.recMode = null;
-  state.listening = false;
-  try { state.rec.stop(); } catch {}
-  updateVoiceUi();
-  renderHud();
 }
 
 let audioCtx;
@@ -1125,14 +1588,29 @@ function loadVoices() {
 }
 
 function cleanSpeech(text) {
-  return String(text)
-    .replace(/```[\s\S]*?```/g, ' code block ')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, ' link ')
-    .replace(/[*_#>`]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 900);
+  let out = String(text || '');
+  out = out.replace(/```[\s\S]*?```/g, ' ');
+  out = out.replace(/~~~[\s\S]*?~~~/g, ' ');
+  out = out.replace(/```[\s\S]*$/g, ' ');
+  out = out.replace(/~~~[\s\S]*$/g, ' ');
+  out = out.replace(/`[^`\n]*`/g, ' ');
+  out = out.replace(/^\s*\|.*\|\s*$/gm, ' ');
+  out = out.replace(/^\s*(?:\$|PS>|npm|npx|pnpm|yarn|node|git|python|pip|cd|mkdir|curl|const|let|var|function|SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b.*$/gm, ' ');
+  out = out.replace(/^(?: {4}|\t).*$/gm, ' ');
+  out = out.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  out = out.replace(/https?:\/\/\S+/g, ' ');
+  out = out.replace(/<(code|pre|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+  out = out.replace(/<[^>]+>/g, ' ');
+  out = out.replace(/^\s*(?:[-+*]|\d+[.)])\s+/gm, ' ');
+  out = out.replace(/[#>*_~`|]/g, ' ');
+  out = out.replace(/\s+([.,!?;:])/g, '$1');
+  out = out.replace(/\s+/g, ' ').trim();
+  if (out.length > 900) {
+    const cut = out.slice(0, 900);
+    const stop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf('! '), cut.lastIndexOf('? '));
+    out = (stop > 300 ? cut.slice(0, stop + 1) : cut).trim();
+  }
+  return out;
 }
 
 function stopSpeech() {
@@ -1215,8 +1693,13 @@ async function speakNeural(text, voice, seq) {
 }
 
 function speak(text, voiceOverride) {
+  if (!state.voiceLeader) return;
   const plain = cleanSpeech(text);
   if (!plain) return;
+  const now = Date.now();
+  if (plain === state.lastSpoken && now - state.lastSpokenAt < 1500) return;
+  state.lastSpoken = plain;
+  state.lastSpokenAt = now;
   stopSpeech();
   const seq = state.speechSeq;
   const wanted = voiceOverride != null ? String(voiceOverride) : (state.config?.voice?.name || '');
@@ -1291,6 +1774,7 @@ function setView(view) {
     refreshAutomations().catch((err) => toast(err.message, true));
   }
   if (view === 'memory') refreshMemories().catch((err) => toast(err.message, true));
+  if (view === 'audit') refreshAudit().catch((err) => toast(err.message, true));
   if (view === 'skills') {
     api('/api/skills').then((data) => { state.skills = data.skills || []; renderSkills(); }).catch(() => {});
   }
@@ -1368,28 +1852,36 @@ async function addMcpServer() {
   }
 }
 
-function micClick() {
-  if (!state.voiceSupported) return toast('Speech recognition needs Chrome or Edge', true);
-  if (state.wake) { state.wake = false; updateVoiceUi(); }
-  const wasActive = state.listening || state.recMode === 'wake';
-  if (wasActive) stopRecognition();
-  setTimeout(() => startRecognition('command'), wasActive ? 280 : 0);
+async function micClick() {
+  if (!state.voiceSupported) return toast('Voice input needs microphone recording support', true);
+  if (!transcriptionReady()) return toast('Add a transcription key in Settings → Transcription Key', true);
+  if (state.starting) { stopVoice(); return; }
+  if (state.recMode === 'wake' && state.listening) {
+    stopVoice();
+    await startCommandCapture();
+    return;
+  }
+  if (state.listening) { stopVoice(); return; }
+  if (state.wake) stopVoice();
+  await startCommandCapture();
 }
 
 function toggleWake(on) {
   if (on && !state.voiceSupported) {
     $('#wakeToggle').checked = false;
-    return toast('Speech recognition needs Chrome or Edge', true);
+    return toast('Voice input needs microphone recording support', true);
   }
-  state.wake = Boolean(on);
-  updateVoiceUi();
-  if (on) {
-    beep(880);
-    startRecognition('wake');
-    toast('Wake word armed. Say “' + (state.config?.voice?.wakeWord || 'jarvis') + '” followed by a command.');
-  } else if (state.recMode === 'wake') {
-    stopRecognition();
+  if (on && !transcriptionReady()) {
+    $('#wakeToggle').checked = false;
+    return toast('Add a transcription key in Settings → Transcription Key', true);
   }
+  if (on && state.starting) { stopVoice(); return; }
+  if (!on) { stopVoice(); return; }
+  stopVoice();
+  state.wake = true;
+  beep(880);
+  startWake();
+  toast('Wake word armed. Say “' + (state.config?.voice?.wakeWord || 'jarvis') + '” followed by a command.');
 }
 
 async function createGoal() {
@@ -1554,8 +2046,39 @@ function bindEvents() {
     const b = e.target.closest('[data-mcp-restart], [data-mcp-remove]');
     if (b) handleMcpRow(b);
   });
+  $('#refreshAudit').addEventListener('click', () => refreshAudit().catch((err) => toast(err.message, true)));
+  $('#checkpointList').addEventListener('click', (e) => {
+    const diff = e.target.closest('[data-cp-diff]');
+    if (diff) return showCheckpointDiff(Number(diff.dataset.cpDiff));
+    const undo = e.target.closest('[data-cp-undo]');
+    if (undo) return undoCheckpointFromUi(Number(undo.dataset.cpUndo));
+  });
+  $('#backupBtn').addEventListener('click', () => downloadUrl('/api/backup'));
+  $('#exportBtn').addEventListener('click', () => downloadUrl('/api/export'));
+  $('#restoreBtn').addEventListener('click', async () => {
+    const file = $('#restoreFile').files?.[0];
+    if (!file) return toast('Choose a .db backup first', true);
+    if (!window.confirm('Replace the current database with ' + file.name + '? A safety copy is kept.')) return;
+    try {
+      const res = await fetch('/api/restore', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) throw new Error(data.error || 'Restore failed');
+      toast('Restored. Reloading…');
+      setTimeout(() => window.location.reload(), 700);
+    } catch (err) { toast(err.message, true); }
+  });
+  $('#clearGrants').addEventListener('click', async () => {
+    if (!window.confirm('Forget every session and always-allow approval?')) return;
+    try {
+      const data = await api('/api/approvals/grants', { method: 'DELETE' });
+      state.grants = { session: data.session || [], always: data.always || [] };
+      $('#grantCount').textContent = '0';
+      toast('Remembered approvals cleared');
+    } catch (err) { toast(err.message, true); }
+  });
   $('#saveConfig').addEventListener('click', saveSettings);
   $('#saveModelKey').addEventListener('click', saveModelKey);
+  $('#saveTranscribeKey').addEventListener('click', saveTranscribeKey);
   $('#saveTelegram').addEventListener('click', saveTelegram);
   $('#telegramTest').addEventListener('click', async () => {
     try { await api('/api/telegram/test', { method: 'POST' }); toast('Test message sent'); }
@@ -1574,6 +2097,7 @@ async function init() {
   bindEvents();
   syncAutomationFields();
   initVoice();
+  claimVoiceLeader();
   try {
     await loadBootstrap();
   } catch (err) {

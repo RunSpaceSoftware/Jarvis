@@ -16,7 +16,9 @@ const DEFAULTS = {
     temperature: 0.6,
     maxTokens: 4096,
     contextMessages: 40,
-    compactAfter: 60
+    compactAfter: 60,
+    inputPricePerMTok: 0,
+    outputPricePerMTok: 0
   },
   server: { port: 8787, host: '127.0.0.1', allowedHosts: [] },
   agent: {
@@ -25,10 +27,14 @@ const DEFAULTS = {
     maxStepsPerTurn: 30,
     maxGoalRuns: 200,
     shellTimeoutSec: 120,
-    approvalTimeoutSec: 300
+    approvalTimeoutSec: 300,
+    turnTokenBudget: 0,
+    missionTokenBudget: 0,
+    turnCostBudget: 0,
+    missionCostBudget: 0
   },
   telegram: { enabled: true, chatId: '', updateMinutes: 3, voiceReplies: false },
-  voice: { wakeWord: 'jarvis', autoSpeak: true, name: '' },
+  voice: { wakeWord: 'jarvis', autoSpeak: true, name: '', transcribeEngine: 'api', transcribeModel: 'gpt-4o-mini-transcribe', transcribeBaseUrl: 'https://api.openai.com/v1', localModel: 'base.en', language: 'en' },
   mcpServers: {},
   integrations: {
     browser: { path: '', headless: false, port: 9222, allowLocal: false },
@@ -118,6 +124,10 @@ export function modelKey() {
   return readSecretFile(['model_key.txt', 'api_key.txt']) || process.env.JARVIS_MODEL_KEY || process.env.OPENAI_API_KEY || '';
 }
 
+export function transcribeKey() {
+  return readSecretFile(['transcribe_key.txt']) || process.env.JARVIS_TRANSCRIBE_KEY || '';
+}
+
 export function telegramToken() {
   return readSecretFile(['telegram_token.txt', 'telegram.txt']) || process.env.JARVIS_TELEGRAM_TOKEN || '';
 }
@@ -137,6 +147,7 @@ export function publicConfig(cfg, opts = {}) {
   const copy = structuredClone(cfg);
   copy.secrets = {
     modelKey: Boolean(modelKey()),
+    transcribeKey: Boolean(transcribeKey()),
     telegramToken: Boolean(telegramToken()),
     discordToken: Boolean(discordToken())
   };

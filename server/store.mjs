@@ -4,9 +4,12 @@ import path from 'node:path';
 import { DATA_DIR, ensureDirs } from './config.mjs';
 
 ensureDirs();
-const db = new DatabaseSync(path.join(DATA_DIR, 'jarvis.db'));
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec(`
+const DB_PATH = path.join(DATA_DIR, 'jarvis.db');
+let db;
+function openDb() {
+  db = new DatabaseSync(DB_PATH);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(`
 CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
 CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id INTEGER, role TEXT, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at INTEGER, hidden INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS summaries (session_id INTEGER PRIMARY KEY, content TEXT, through_id INTEGER, updated_at INTEGER);
@@ -17,13 +20,21 @@ CREATE TABLE IF NOT EXISTS reminders (id INTEGER PRIMARY KEY, text TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS automations (id INTEGER PRIMARY KEY, name TEXT NOT NULL, prompt TEXT NOT NULL, kind TEXT NOT NULL, every_sec INTEGER DEFAULT 0, at_time TEXT DEFAULT '', weekdays TEXT DEFAULT '', next_run INTEGER DEFAULT 0, last_run INTEGER DEFAULT 0, last_status TEXT DEFAULT '', last_result TEXT DEFAULT '', enabled INTEGER DEFAULT 1, token TEXT DEFAULT '', created_at INTEGER);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, type TEXT, text TEXT, data TEXT, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at INTEGER, actor TEXT, session_id INTEGER, goal_id INTEGER, action TEXT, target TEXT, status TEXT, detail TEXT, data TEXT);
+CREATE TABLE IF NOT EXISTS spend (id INTEGER PRIMARY KEY, at INTEGER, session_id INTEGER, goal_id INTEGER, turn_id INTEGER, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER, cost REAL, note TEXT);
+CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY, at INTEGER, session_id INTEGER, goal_id INTEGER, turn_id INTEGER, path TEXT, rel TEXT, tool TEXT, before TEXT, after TEXT, created INTEGER DEFAULT 0, undone INTEGER DEFAULT 0);
 `);
-try { db.exec('ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0'); } catch {}
-db.exec('CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);');
-db.exec('CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);');
-db.exec('CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, next_run);');
-db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_automations_token ON automations(token) WHERE token != \'\';');
-archiveOld();
+  try { db.exec('ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0'); } catch {}
+  db.exec('CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, next_run);');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_automations_token ON automations(token) WHERE token != \'\';');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_audit_at ON audit(at);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_spend_goal ON spend(goal_id, id);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_checkpoints_at ON checkpoints(at);');
+  archiveOld();
+}
+openDb();
 
 export function now() { return Date.now(); }
 const J = (v) => (v == null ? null : JSON.stringify(v));
@@ -257,13 +268,125 @@ export function listEvents(limit = 100) {
   return db.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(limit).reverse().map((e) => ({ ...e, data: P(e.data) }));
 }
 
+export function addAudit(entry = {}) {
+  const info = db.prepare('INSERT INTO audit(at, actor, session_id, goal_id, action, target, status, detail, data) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(Number(entry.at) || now(), String(entry.actor || 'agent').slice(0, 40), entry.sessionId ?? null, entry.goalId ?? null,
+      String(entry.action || 'action').slice(0, 120), String(entry.target || '').slice(0, 500), String(entry.status || 'ok').slice(0, 40),
+      String(entry.detail || '').slice(0, 2000), J(entry.data));
+  db.prepare('DELETE FROM audit WHERE id < (SELECT MAX(id) FROM audit) - 5000').run();
+  return Number(info.lastInsertRowid);
+}
+export function listAudit(limit = 200) {
+  return db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(Math.min(1000, Math.max(1, Number(limit) || 200))).map((r) => ({ ...r, data: P(r.data) }));
+}
+
+export function addSpend(entry = {}) {
+  const prompt = Math.max(0, Math.round(Number(entry.promptTokens) || 0));
+  const completion = Math.max(0, Math.round(Number(entry.completionTokens) || 0));
+  const total = Math.max(prompt + completion, Math.round(Number(entry.totalTokens) || 0));
+  const cost = Math.max(0, Number(entry.cost) || 0);
+  const info = db.prepare('INSERT INTO spend(at, session_id, goal_id, turn_id, model, prompt_tokens, completion_tokens, total_tokens, cost, note) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run(Number(entry.at) || now(), entry.sessionId ?? null, entry.goalId ?? null, entry.turnId ?? null, String(entry.model || '').slice(0, 180), prompt, completion, total, cost, String(entry.note || '').slice(0, 300));
+  db.prepare('DELETE FROM spend WHERE id < (SELECT MAX(id) FROM spend) - 5000').run();
+  return { id: Number(info.lastInsertRowid), promptTokens: prompt, completionTokens: completion, totalTokens: total, cost };
+}
+export function listSpend(limit = 100, goalId = null) {
+  const n = Math.min(1000, Math.max(1, Number(limit) || 100));
+  if (goalId) return db.prepare('SELECT * FROM spend WHERE goal_id = ? ORDER BY id DESC LIMIT ?').all(goalId, n);
+  return db.prepare('SELECT * FROM spend ORDER BY id DESC LIMIT ?').all(n);
+}
+export function spendTotals(goalId = null) {
+  const row = goalId
+    ? db.prepare('SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt, COALESCE(SUM(completion_tokens),0) AS completion, COALESCE(SUM(total_tokens),0) AS tokens, COALESCE(SUM(cost),0) AS cost FROM spend WHERE goal_id = ?').get(goalId)
+    : db.prepare('SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt, COALESCE(SUM(completion_tokens),0) AS completion, COALESCE(SUM(total_tokens),0) AS tokens, COALESCE(SUM(cost),0) AS cost FROM spend').get();
+  return { calls: row.calls, promptTokens: row.prompt, completionTokens: row.completion, tokens: row.tokens, cost: row.cost };
+}
+export function addCheckpoint(entry = {}) {
+  const info = db.prepare('INSERT INTO checkpoints(at, session_id, goal_id, turn_id, path, rel, tool, before, after, created, undone) VALUES(?,?,?,?,?,?,?,?,?,?,0)')
+    .run(now(), entry.sessionId ?? null, entry.goalId ?? null, entry.turnId ?? null, String(entry.path || ''), String(entry.rel || ''),
+      String(entry.tool || 'write_file'), String(entry.before ?? ''), String(entry.after ?? ''), entry.created ? 1 : 0);
+  return Number(info.lastInsertRowid);
+}
+export function listCheckpoints(limit = 50) {
+  return db.prepare('SELECT id, at, session_id, goal_id, turn_id, rel, path, tool, created, undone, length(before) AS before_bytes, length(after) AS after_bytes FROM checkpoints ORDER BY id DESC LIMIT ?')
+    .all(Math.min(500, Math.max(1, Number(limit) || 50)));
+}
+export function getCheckpoint(id) {
+  return db.prepare('SELECT * FROM checkpoints WHERE id = ?').get(Number(id)) || null;
+}
+export function markCheckpointUndone(id) {
+  return db.prepare('UPDATE checkpoints SET undone = 1 WHERE id = ?').run(Number(id)).changes > 0;
+}
+
+export function exportData() {
+  const table = (name, order = 'id') => db.prepare('SELECT * FROM ' + name + ' ORDER BY ' + order + ' ASC').all();
+  return {
+    exportedAt: new Date().toISOString(),
+    sessions: table('sessions'),
+    messages: table('messages'),
+    summaries: table('summaries', 'session_id'),
+    memories: table('memories'),
+    goals: table('goals'),
+    runs: table('runs'),
+    reminders: table('reminders'),
+    automations: table('automations')
+  };
+}
+
+export function backupDatabase(dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.rmSync(dest, { force: true });
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  try {
+    db.exec("VACUUM INTO '" + String(dest).replace(/'/g, "''") + "'");
+  } catch {
+    fs.copyFileSync(DB_PATH, dest);
+  }
+  return dest;
+}
+
+export function restoreDatabase(file) {
+  const raw = fs.readFileSync(file);
+  if (raw.length < 100 || raw.subarray(0, 16).toString('latin1') !== 'SQLite format 3\u0000') throw new Error('Not a SQLite database');
+  const tmp = DB_PATH + '.restore-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(tmp, raw);
+  let test;
+  try {
+    test = new DatabaseSync(tmp);
+    const integrity = test.prepare('PRAGMA integrity_check').all();
+    if (!integrity.length || String(Object.values(integrity[0])[0]).toLowerCase() !== 'ok') throw new Error('Database integrity check failed');
+    const names = new Set(test.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+    for (const required of ['sessions', 'messages', 'goals', 'kv']) if (!names.has(required)) throw new Error('Backup is missing table: ' + required);
+  } finally {
+    try { test?.close(); } catch {}
+  }
+  const safety = DB_PATH + '.before-restore-' + Date.now();
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  db.close();
+  try { fs.copyFileSync(DB_PATH, safety); } catch {}
+  try {
+    fs.copyFileSync(tmp, DB_PATH);
+    for (const side of ['-wal', '-shm']) { try { fs.rmSync(DB_PATH + side, { force: true }); } catch {} }
+    openDb();
+  } catch (err) {
+    try { fs.copyFileSync(safety, DB_PATH); openDb(); } catch {}
+    throw err;
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+  }
+  return { safety };
+}
+
 export function stats() {
   return {
     messages: db.prepare('SELECT COUNT(*) AS c FROM messages').get().c,
     memories: db.prepare('SELECT COUNT(*) AS c FROM memories').get().c,
     goals: db.prepare('SELECT COUNT(*) AS c FROM goals').get().c,
     runs: db.prepare('SELECT COUNT(*) AS c FROM runs').get().c,
-    dbBytes: fs.existsSync(path.join(DATA_DIR, 'jarvis.db')) ? fs.statSync(path.join(DATA_DIR, 'jarvis.db')).size : 0
+    audit: db.prepare('SELECT COUNT(*) AS c FROM audit').get().c,
+    spend: db.prepare('SELECT COUNT(*) AS c FROM spend').get().c,
+    checkpoints: db.prepare('SELECT COUNT(*) AS c FROM checkpoints').get().c,
+    dbBytes: fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0
   };
 }
 

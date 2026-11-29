@@ -341,10 +341,60 @@ export const TOOL_DEFS = [
 
 // Runs the in-code approval flow for a risky call. Returns true when the user approved it
 // (the model's own confirm flag is never trusted), false when approvals are switched off.
-async function gate(ctx, tool, summary) {
+async function gate(ctx, tool, summary, scope = '', scopeLabel = '') {
   if (ctx.cfg?.safety?.requireApproval === false) return false;
-  await requireApproval(ctx, tool, summary);
+  await requireApproval(ctx, tool, summary, scope || tool, scopeLabel || tool);
   return true;
+}
+
+const MAX_CHECKPOINT_BYTES = 2_000_000;
+
+function checkpointBefore(ctx, cfg, abs) {
+  if (!fs.existsSync(abs)) return { before: '', created: true, ok: true };
+  const stat = fs.statSync(abs);
+  if (stat.size > MAX_CHECKPOINT_BYTES) return { before: '', created: false, ok: false };
+  return { before: fs.readFileSync(abs, 'utf8'), created: false, ok: true };
+}
+
+function recordCheckpoint(ctx, cfg, abs, tool, before, after, created, ok) {
+  const rel = path.relative(ensureWorkspace(cfg), abs).replace(/\\/g, '/');
+  const id = ok ? store.addCheckpoint({
+    sessionId: ctx.sessionId ?? null, goalId: ctx.goalId ?? null, turnId: ctx.turnId ?? null,
+    path: abs, rel, tool, before, after, created
+  }) : 0;
+  store.addAudit({
+    actor: 'agent', sessionId: ctx.sessionId ?? null, goalId: ctx.goalId ?? null,
+    action: 'file.' + (tool === 'write_file' ? 'write' : 'edit'), target: rel, status: ok ? 'ok' : 'skipped',
+    detail: ok ? 'Saved checkpoint #' + id : 'File too large for a checkpoint (>2 MB)',
+    data: { checkpointId: id || null, bytes: Buffer.byteLength(after), created }
+  });
+  return id;
+}
+
+export function undoCheckpoint(id, cfg, ctx = {}) {
+  const cp = store.getCheckpoint(Number(id));
+  if (!cp) throw new Error('Checkpoint not found');
+  if (cp.undone) throw new Error('Checkpoint already undone');
+  const abs = resolveSafe(cp.rel, cfg, true);
+  if (cp.created) {
+    if (fs.existsSync(abs)) {
+      if (fs.readFileSync(abs, 'utf8') !== cp.after) throw new Error('File changed since this checkpoint; refusing to delete it');
+      fs.unlinkSync(abs);
+    }
+  } else {
+    const current = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
+    if (current !== cp.after) throw new Error('File changed since this checkpoint; refusing to overwrite it');
+    fs.writeFileSync(abs, cp.before, 'utf8');
+  }
+  store.markCheckpointUndone(cp.id);
+  try {
+    store.addAudit({
+      actor: 'user', sessionId: ctx.sessionId ?? null, goalId: ctx.goalId ?? null,
+      action: 'file.undo', target: cp.rel, status: 'ok',
+      detail: 'Restored checkpoint #' + cp.id, data: { checkpointId: cp.id }
+    });
+  } catch {}
+  return { id: cp.id, rel: cp.rel, undone: true };
 }
 
 export async function executeTool(name, args, ctx) {
@@ -365,7 +415,7 @@ export async function executeTool(name, args, ctx) {
         if (!allowed.includes(name)) {
           throw new Error('Command "' + name + '" is not allowed. Allowed: ' + (allowed.join(', ') || '(none — add commands in Settings)'));
         }
-        if (cfg.safety.approveShell) await requireApproval(ctx, 'shell', 'Run: ' + String(args.command).slice(0, 800));
+        if (cfg.safety.approveShell) await requireApproval(ctx, 'shell', 'Run: ' + String(args.command).slice(0, 800), 'shell:' + name, 'Shell · ' + name);
         const timeout = Math.min(900, Number(args.timeoutSec) || cfg.agent.shellTimeoutSec || 120);
         const r = await runShell(argv, timeout, ctx.signal, cfg);
         const parts = [];
@@ -389,9 +439,12 @@ export async function executeTool(name, args, ctx) {
       }
       case 'write_file': {
         const abs = resolveSafe(args.path, cfg, true);
+        const snap = checkpointBefore(ctx, cfg, abs);
+        const after = String(args.content ?? '');
         fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, String(args.content ?? ''), 'utf8');
-        return 'Wrote ' + Buffer.byteLength(String(args.content ?? '')) + ' bytes to ' + path.relative(ensureWorkspace(cfg), abs);
+        fs.writeFileSync(abs, after, 'utf8');
+        const checkpointId = recordCheckpoint(ctx, cfg, abs, 'write_file', snap.before, after, snap.created, snap.ok);
+        return 'Wrote ' + Buffer.byteLength(after) + ' bytes to ' + path.relative(ensureWorkspace(cfg), abs) + (checkpointId ? ' (checkpoint #' + checkpointId + ')' : '');
       }
       case 'edit_file': {
         const abs = resolveSafe(args.path, cfg, true);
@@ -402,8 +455,10 @@ export async function executeTool(name, args, ctx) {
         const count = text.split(oldStr).length - 1;
         if (count === 0) throw new Error('old_string not found in ' + args.path);
         if (count > 1) throw new Error('old_string appears ' + count + ' times; make it unique');
-        fs.writeFileSync(abs, text.replace(oldStr, String(args.new_string ?? '')), 'utf8');
-        return 'Edited ' + path.relative(ensureWorkspace(cfg), abs);
+        const after = text.replace(oldStr, String(args.new_string ?? ''));
+        fs.writeFileSync(abs, after, 'utf8');
+        const checkpointId = recordCheckpoint(ctx, cfg, abs, 'edit_file', text, after, false, text.length <= MAX_CHECKPOINT_BYTES);
+        return 'Edited ' + path.relative(ensureWorkspace(cfg), abs) + (checkpointId ? ' (checkpoint #' + checkpointId + ')' : '');
       }
       case 'list_files': {
         const ws = ensureWorkspace(cfg);
@@ -582,9 +637,9 @@ export async function executeTool(name, args, ctx) {
         const action = String(args?.action || '');
         let approved = false;
         if (action === 'email_send') {
-          approved = await gate(ctx, 'google · send email', 'Send email\nTo: ' + String(args.to || '') + '\nSubject: ' + String(args.subject || '') + '\n\n' + String(args.body || '').slice(0, 1000));
+          approved = await gate(ctx, 'google · send email', 'Send email\nTo: ' + String(args.to || '') + '\nSubject: ' + String(args.subject || '') + '\n\n' + String(args.body || '').slice(0, 1000), 'google:email_send', 'Google · email');
         } else if (action === 'calendar_create') {
-          approved = await gate(ctx, 'google · create event', 'Create calendar event\n' + String(args.summary || '') + '\n' + String(args.start || '') + ' → ' + String(args.end || '') + (args.description ? '\n' + String(args.description).slice(0, 500) : ''));
+          approved = await gate(ctx, 'google · create event', 'Create calendar event\n' + String(args.summary || '') + '\n' + String(args.start || '') + ' → ' + String(args.end || '') + (args.description ? '\n' + String(args.description).slice(0, 500) : ''), 'google:calendar_create', 'Google · calendar');
         }
         return truncate(await googleTool(approved ? { ...args, confirm: true } : args));
       }
@@ -607,7 +662,7 @@ export async function executeTool(name, args, ctx) {
         let approved = false;
         if (method !== 'GET') {
           const body = args.body == null ? '' : (typeof args.body === 'string' ? args.body : JSON.stringify(args.body));
-          approved = await gate(ctx, 'github · ' + method, method + ' https://api.github.com' + String(args.path || '') + (body ? '\n\n' + body.slice(0, 800) : ''));
+          approved = await gate(ctx, 'github · ' + method, method + ' https://api.github.com' + String(args.path || '') + (body ? '\n\n' + body.slice(0, 800) : ''), 'github:' + method, 'GitHub · ' + method);
         }
         return truncate(await githubTool(approved ? { ...args, confirm: true } : args));
       }
@@ -615,7 +670,9 @@ export async function executeTool(name, args, ctx) {
         const method = String(args?.method || 'GET').toUpperCase();
         if (method !== 'GET' && method !== 'HEAD') {
           const body = args.body == null ? '' : (typeof args.body === 'string' ? args.body : JSON.stringify(args.body));
-          await gate(ctx, 'http_request · ' + method, method + ' ' + String(args.url || '') + (body ? '\n\n' + body.slice(0, 800) : ''));
+          let host = '';
+          try { host = new URL(String(args.url || '')).host; } catch {}
+          await gate(ctx, 'http_request · ' + method, method + ' ' + String(args.url || '') + (body ? '\n\n' + body.slice(0, 800) : ''), 'http:' + (host || method), 'HTTP · ' + (host || method));
         }
         return truncate(await httpTool(args, cfg));
       }

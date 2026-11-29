@@ -1,6 +1,6 @@
 # JARVIS
 
-A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, scheduled tasks and inbound webhooks, timed reminders, MCP servers, and a Telegram bridge. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
+A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, scheduled tasks and inbound webhooks, timed reminders, MCP servers, and a Telegram bridge — with an audit trail, spend budgets, file checkpoints and one-click backups. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
 
 ```
   http://127.0.0.1:8787
@@ -24,6 +24,8 @@ pip install edge-tts
 Without it, spoken replies fall back to the browser’s installed voices.
 
 Put your model API key in **`secrets/model_key.txt`** (one line, no quotes), or paste it in **Settings → API Key**. The key never goes to the browser after saving; the UI only shows a `stored/missing` flag.
+
+Voice input works in cloud mode or fully locally with Whisper. In cloud mode the default is OpenAI at `https://api.openai.com/v1` with `gpt-4o-mini-transcribe`, which uses **`secrets/transcribe_key.txt`** (or **Settings → Transcription Key**) — your chat key is only reused when both base URLs are identical. You can instead set **Voice → Transcription base URL** to any OpenAI-compatible audio endpoint, such as Groq (`https://api.groq.com/openai/v1` + `whisper-large-v3-turbo`), or a local server. For local Whisper, install it with `python -m pip install faster-whisper`, then select **Voice → Transcription engine → Local Whisper** (details in §5).
 
 Before real work, open **Settings → Sandbox** and choose the folder Jarvis may use. Default is `workspace/` next to the project; point it at a dedicated folder if you want stronger separation, and add only the commands you trust.
 
@@ -72,9 +74,9 @@ Use **Automation** to run a prompt at an interval, at a local time, on chosen we
 3. The Settings panel shows a pairing code (8 digits, single use, valid for 15 minutes). On your phone send `/pair <code>` to the bot in a private chat.
 4. Talk to Jarvis by message. Replies to your last message are steering; `/stop` stops the current turn.
 
-Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages have Yes/No buttons; question messages have option buttons or accept a reply to that message.
+Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages offer **Once**, **This session**, **Always** and **Deny**; `/approve <id>` means once. Question messages have option buttons or accept a reply to that message.
 
-You can send images and documents to the bot. Files up to 20 MB are saved under `telegram-inbox/` in the configured workspace. Images go to `see_image`; PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Unsupported types are refused with a reply. Telegram voice messages from you are still ignored.
+You can send images, documents and voice notes to the bot. Images and documents up to 20 MB are saved under `telegram-inbox/` in the configured workspace; images go to `see_image`, and PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Voice notes are transcribed with the Voice settings, the transcript is sent back for confirmation, then handled as a normal message. Unsupported types are refused with a reply.
 
 Jarvis can send a workspace file back with `send_telegram_file`. JPEG, PNG and WebP images up to 10 MB are sent as photos; other files, or larger images, are sent as documents up to 50 MB. It only does this when you ask.
 
@@ -88,11 +90,13 @@ Telegram bots cannot place real phone calls. Voice notes are the honest equivale
 
 ## 5. Voice
 
-Speech recognition uses the browser’s Web Speech API — use Chrome or Edge and allow the microphone. Spoken replies use `edge-tts` neural voices when it is installed, with the browser voice as fallback.
+Speech is recorded with the browser microphone and sent to the selected speech-to-text engine: a cloud/OpenAI-compatible endpoint (`gpt-4o-mini-transcribe` on OpenAI by default) or a local `faster-whisper` model. The browser’s Web Speech API is not used. Spoken replies use `edge-tts` neural voices when installed, with the browser voice as fallback.
 
-- **Mic** = push to talk. Speech is transcribed and sent as a normal message.
-- **Wake word** = continuous listening in that tab. Say “Jarvis, …” or “Jarvis” then your command. The tab must stay open; audio is handled by the browser engine.
-- **Spoken replies** reads answers aloud (markdown and code stripped). Toggle any time.
+- **Mic** = push to talk. Recording stops after about a second of silence and the transcript is sent as a normal message.
+- **Wake word** = continuous listening in that tab. Say “Jarvis, …” or “Jarvis” then your command. The tab must stay open. Each detected phrase is transcribed on the server, so wake listening needs the transcription engine configured.
+- **Cloud** = set **Voice → API transcription base URL**, **API model** and **language**. The default endpoint needs a key in **Settings → Transcription Key**; a local OpenAI-compatible endpoint can run without one.
+- **Local Whisper** = install with `python -m pip install faster-whisper`, then set **Voice → Transcription engine → Local Whisper** and choose a model: `base.en` is the lightweight default, `small.en` is a good quality/speed tradeoff, and `large-v3` is the most accurate. `.en` models are English-only; use `base`, `small` or `large-v3` for other languages. The first transcription downloads the model to the Hugging Face cache, and later runs are offline. Local mode uses CPU int8 by default; set `JARVIS_WHISPER_DEVICE=cuda` and `JARVIS_WHISPER_COMPUTE=float16` for a CUDA GPU. Loading the model per clip makes wake listening slower than cloud mode.
+- **Spoken replies** reads answers aloud (code, commands, tables, URLs and markdown stripped). Only one open Jarvis tab speaks. Toggle any time.
 - **Spoken voice** is selectable in Settings, with a test button. `Auto` tries the British `en-GB-RyanNeural` voice first, then the best installed browser voice. You can also pick Sonia, Libby, Guy, Andrew, or Aria.
 - Neural playback needs `pip install edge-tts` and an internet connection. Audio is streamed to the browser as it is generated, so it starts before the full clip is ready. If synthesis fails, `Auto` falls back to the browser voice; an explicitly selected neural voice stays silent and shows an error instead of switching to Mark.
 - Wake word, voice, and default speaking are configurable in Settings.
@@ -134,9 +138,9 @@ File tools are restricted to the configured workspace. Shell commands are disabl
 2. Create an OAuth client of type **Desktop app**, download the JSON, and save it as `secrets/google_client.json`. While the app is in Testing, add your Google account as a test user.
 3. Run `npm run google-auth`, open the printed URL, and approve access. The refresh token is saved to `secrets/google_token.json`.
 
-`google` actions: `status`, `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`. Sending email and creating events pause for your approval (see section 11).
+`google` actions: `status`, `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`. Sending email and creating events pause for your approval (see section 12).
 
-**GitHub.** Save a fine-grained token in `secrets/github_token.txt`. The `github` tool takes `method`, `path` (for example `/repos/owner/repo/issues`), and optional `body`. Anything other than GET waits for your approval (see section 11).
+**GitHub.** Save a fine-grained token in `secrets/github_token.txt`. The `github` tool takes `method`, `path` (for example `/repos/owner/repo/issues`), and optional `body`. Anything other than GET waits for your approval (see section 12).
 
 **HTTP/webhooks.** Add allowed hostnames to `config/config.json`:
 
@@ -186,16 +190,28 @@ Jarvis sees the index every turn and calls `use_skill` to load the body when rel
 - Use the **Memory** tab to add, search, and forget entries.
 - `JARVIS.md` is for stable instructions; memory is for learned facts.
 
-## 10. Configuration
+## 10. Audit, spend, checkpoints and backups
+
+**Audit trail.** Every tool call, approval decision and file write is recorded with time, session, mission, actor, status and a short result preview. Secret-looking tool arguments (keys, tokens, passwords, cookies) are redacted. Open **Audit** to inspect the log.
+
+**Spend budgets.** Settings has per-turn and per-mission limits for tokens and estimated cost. `0` means unlimited. Prices are USD per 1M input/output tokens and are only used for local estimates; set them to your provider's rates. When a limit is reached, Jarvis stops before the next model call, posts a visible explanation, and (for a mission) pauses it. **Audit → Spend by call** shows each model request, its prompt/completion tokens and cost, so "why did it spend this?" has an answer.
+
+**Scoped approvals.** Risky actions offer **Once**, **This session**, **Always** or **Deny**. A session grant lasts until the server restarts; an always grant is saved. Grants are scoped narrowly — shell by program (for example `npm`), Google by action, GitHub by method, HTTP by host — not by exact command text. Clear remembered grants from **Settings → Data & Backup**.
+
+**File checkpoints.** `write_file` and `edit_file` snapshot the previous content before writing (up to 2 MB). In **Audit → File checkpoints**, **Diff** shows a compact before/after, and **Undo** restores it. Undo refuses if the file changed after the checkpoint. Shell commands and MCP tools that edit files are not snapshotted.
+
+**Backup, restore, export.** **Settings → Data & Backup** downloads a consistent SQLite backup (WAL checkpointed with `VACUUM INTO`), or a JSON export of sessions, messages, summaries, memories, missions, runs, reminders, automations and non-secret config. Restore accepts a `.db` upload, validates the SQLite header and `PRAGMA integrity_check`, keeps a `.before-restore-*` safety copy, and reloads the database. Restore is refused while a turn or mission is running. The UI downloads are `GET /api/backup` and `GET /api/export`; restore is `POST /api/restore` with `application/octet-stream`.
+
+## 11. Configuration
 
 `config/config.json` is created on first boot and edited from Settings. Important fields:
 
 ```json
 {
-  "model": { "baseUrl": "…", "model": "…", "temperature": 0.6, "maxTokens": 4096, "contextMessages": 40, "compactAfter": 60 },
-  "agent": { "autopilot": true, "autonomyIntervalSec": 180, "maxStepsPerTurn": 30, "maxGoalRuns": 200 },
+  "model": { "baseUrl": "…", "model": "…", "temperature": 0.6, "maxTokens": 4096, "contextMessages": 40, "compactAfter": 60, "inputPricePerMTok": 0, "outputPricePerMTok": 0 },
+  "agent": { "autopilot": true, "autonomyIntervalSec": 180, "maxStepsPerTurn": 30, "maxGoalRuns": 200, "turnTokenBudget": 0, "missionTokenBudget": 0, "turnCostBudget": 0, "missionCostBudget": 0 },
   "telegram": { "enabled": false, "updateMinutes": 3, "voiceReplies": false },
-  "voice": { "wakeWord": "jarvis", "autoSpeak": false, "name": "" },
+  "voice": { "wakeWord": "jarvis", "autoSpeak": false, "name": "", "transcribeEngine": "api", "transcribeBaseUrl": "https://api.openai.com/v1", "transcribeModel": "gpt-4o-mini-transcribe", "localModel": "base.en", "language": "en" },
   "integrations": {
     "browser": { "path": "", "headless": false, "port": 9222 },
     "http": { "allowedHosts": ["api.example.com"] }
@@ -209,7 +225,7 @@ Jarvis sees the index every turn and calls `use_skill` to load the body when rel
 }
 ```
 
-## 11. Sandbox, permissions & security
+## 12. Sandbox, permissions & security
 
 **Workspace jail.** Set **Settings → Sandbox → Workspace folder** to the folder Jarvis may use (absolute path is best). File tools resolve every read, write, edit, list and grep inside that folder, including all subfolders. Paths outside it are refused, symlink/junction escapes are checked against the real path, and the project's `secrets/` folder is always blocked. The folder is created if missing. Jarvis can do anything it wants inside it.
 
@@ -229,21 +245,21 @@ Only the first program name is checked; arguments are passed literally. Commands
 
 **Other protections.** The server binds `127.0.0.1` only; do not expose it without authentication. Secrets are read from `secrets/*.txt` and the API returns booleans, never values. MCP servers are separate processes outside this jail and get whatever access you give them. Reviewed code executes with your Windows user's permissions — treat missions like background scripts.
 
-**API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies, and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
+**API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies (except the `application/octet-stream` database restore upload), and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
 
-**Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Yes** and **No** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
+**Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Once**, **This session**, **Always** and **Deny** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too, with one grant per program rather than per exact command. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
 
 **Outbound requests.** `web_fetch` refuses loopback, private, link-local and cloud-metadata addresses, validates every redirect hop, checks the address at connect time (so DNS rebinding cannot swap it afterwards) and caps response size. The `browser` tool refuses local and private targets unless `integrations.browser.allowLocal` is `true` (needed to test a dev server). Output from web, email, document, GitHub, HTTP and MCP tools is fenced as untrusted data before the model sees it. That lowers prompt-injection risk but cannot remove it, which is why approvals exist.
 
 **Telegram pairing.** Codes are 8 digits from a cryptographic RNG, single use, and expire after 15 minutes. Five wrong guesses lock pairing for 15 minutes. Pairing only works in a private chat with the bot. Once paired, only the Telegram user who paired can give commands; anything else is ignored and logged in the activity feed, never dropped silently. A chat paired before this change (including a group) keeps working, with a warning that anyone in a group can command Jarvis until you re-pair privately.
 
-**Tests.** `npm test` runs the security tests (SSRF guard, origin/token checks, approvals, config merge).
+**Tests.** `npm test` runs the security tests (SSRF guard, origin/token checks, scoped approvals, checkpoints, budgets, config merge).
 
-## 12. Autostart on Windows
+## 13. Autostart on Windows
 
 Task Scheduler → Create Task → Trigger *At log on* → Action *Start a program* → `D:\Projects\Jarvis\start.cmd`. Set *Start in* to `D:\Projects\Jarvis`. The console window can be minimized; use **Hidden** in Task Scheduler if you prefer. If the window is hidden, read the sign-in token from `data/api_token.txt` and open `http://127.0.0.1:8787/?token=<token>` once per browser.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
@@ -251,7 +267,11 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | 401/404 from model | Check base URL ends in `/v1`, model name, and key. |
 | Telegram `off` | Token missing; save it in Settings and enable the bridge. |
 | Telegram `error` | The status tooltip / server log has the Telegram error text. |
-| Wake word does nothing | Chrome/Edge, mic permission, tab open, and wake toggle on. |
+| Wake word does nothing | Allow the mic, keep the tab open, turn the wake toggle on, and check the transcription key/endpoint in Settings. |
+| `No transcription key` | Save one in **Settings → Transcription Key**, select **Local Whisper**, or point **Voice → API transcription base URL** at a local OpenAI-compatible server. |
+| `Local Whisper needs faster-whisper` | Run `python -m pip install faster-whisper` with the same Python that `python` starts. |
+| Local model download is slow | The first run downloads the model; later runs use the Hugging Face cache. `base.en` is much smaller than `small.en` or `large-v3`. |
+| Transcription API 401/404 | Cloud mode only: check the API base URL, model name and key; the chat provider may not host an audio model. |
 | MCP server fails | Run its command manually once (`npx -y …`); check Node is on PATH. |
 | Google says not connected | Save `secrets/google_client.json`, enable Gmail + Calendar APIs, then run `npm run google-auth`. |
 | Browser will not start | Set `integrations.browser.path` to `chrome.exe` or `msedge.exe`; make sure no other process owns the debug port. |
@@ -261,17 +281,17 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | `Command "x" is not allowed` | Add `x` in **Settings → Sandbox → Allowed commands**. Programs run without a shell, so use separate calls instead of `&&`, pipes or redirection. |
 | Workspace rejected | Use an absolute path that is writable, is not a file, and is not inside the project's `secrets/` folder. |
 
-## 14. Layout
+## 15. Layout
 
 ```
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
           automations.mjs (schedules/webhooks), store.mjs (SQLite), telegram.mjs,
-          skills.mjs, config.mjs, selfcheck.mjs,
+          skills.mjs, config.mjs, selfcheck.mjs, transcribe.mjs, whisper-local.py,
           browser.mjs, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
           github.mjs, git.mjs, http.mjs
 web/      index.html, style.css, app.js (no build step)
 skills/   research, coding
-secrets/  model_key.txt, telegram_token.txt (gitignored)
+secrets/  model_key.txt, transcribe_key.txt, telegram_token.txt (gitignored)
 data/     jarvis.db (gitignored)
 workspace/ default sandbox for file and shell tools (gitignored; change in Settings)
 ```
@@ -280,4 +300,4 @@ Self-check: `node server/selfcheck.mjs`.
 
 ---
 
-*Not checked: real Telegram delivery, a live model, and actual microphone capture require your accounts/hardware. Everything else is exercised locally.*
+*Not checked: real Telegram delivery, a live model, and actual microphone capture require your accounts/hardware. Local Whisper was exercised with generated audio; everything else is checked locally.*

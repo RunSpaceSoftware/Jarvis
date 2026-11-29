@@ -22,14 +22,15 @@ async function readError(res) {
   return new Error(message || ('Model request failed with HTTP ' + res.status));
 }
 
-function buildBody(cfg, { messages, tools, stream, temperature }) {
+function buildBody(cfg, { messages, tools, stream, temperature, maxTokens }) {
   const body = {
     model: cfg.model.model,
     messages,
     stream: Boolean(stream),
     temperature: temperature ?? cfg.model.temperature
   };
-  if (cfg.model.maxTokens) body.max_tokens = cfg.model.maxTokens;
+  const limit = Number(maxTokens) || Number(cfg.model.maxTokens) || 0;
+  if (limit > 0) body.max_tokens = Math.max(1, Math.floor(limit));
   if (tools && tools.length) {
     body.tools = tools;
     body.tool_choice = 'auto';
@@ -37,7 +38,7 @@ function buildBody(cfg, { messages, tools, stream, temperature }) {
   return body;
 }
 
-export async function chat(cfg, { messages, tools = [], onDelta, signal, temperature }) {
+export async function chat(cfg, { messages, tools = [], onDelta, signal, temperature, maxTokens }) {
   const key = modelKey();
   if (!key && !isLocalBase(cfg.model.baseUrl)) {
     throw new Error('No model API key. Put your key in secrets/model_key.txt (or set OPENAI_API_KEY) and reload.');
@@ -48,7 +49,7 @@ export async function chat(cfg, { messages, tools = [], onDelta, signal, tempera
     try {
       const res = await fetch(apiBase(cfg) + '/chat/completions', {
         method: 'POST', headers: headers(cfg), signal,
-        body: JSON.stringify(buildBody(cfg, { messages, tools, stream: true, temperature }))
+        body: JSON.stringify(buildBody(cfg, { messages, tools, stream: true, temperature, maxTokens }))
       });
       if (!res.ok) {
         const err = await readError(res);

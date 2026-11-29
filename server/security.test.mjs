@@ -2,10 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isPrivateAddress, assertPublicUrl, safeFetchText } from './netguard.mjs';
 import { originProblem, tokenOk, allowedHostSet, linkTokenOk } from './auth.mjs';
-import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestion, pendingQuestionForMessage } from './approvals.mjs';
+import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestion, pendingQuestionForMessage, clearApprovalGrants, approvalGrants } from './approvals.mjs';
 import { executeTool } from './tools.mjs';
 import { mergeConfig, isLocalBase } from './config.mjs';
 import { normaliseAutomationInput, describeAutomation, automationPrompt, newWebhookToken } from './automations.mjs';
+import { transcribeAudio } from './transcribe.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadConfig } from './config.mjs';
+import { listCheckpoints } from './store.mjs';
+import { undoCheckpoint } from './tools.mjs';
+import { Agent, auditArgs } from './agent.mjs';
 
 test('isPrivateAddress blocks loopback, private, link-local and mapped forms', () => {
   for (const a of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
@@ -45,9 +52,45 @@ test('originProblem: host, origin, fetch-site and content-type rules', () => {
   assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'sec-fetch-site': 'cross-site' }), api, hosts)?.status, 403);
   assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'text/plain' }, 'POST'), api, hosts)?.status, 415);
   assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'application/json' }, 'POST'), api, hosts), null);
+  const transcribe = new URL('http://localhost/api/transcribe');
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'audio/webm' }, 'POST'), transcribe, hosts), null);
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'application/octet-stream' }, 'POST'), transcribe, hosts), null);
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'audio/webm' }, 'POST'), api, hosts)?.status, 415);
+  const restore = new URL('http://localhost/api/restore');
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'application/octet-stream' }, 'POST'), restore, hosts), null);
+  assert.equal(originProblem(req({ host: '127.0.0.1:8787', 'content-length': '10', 'content-type': 'text/plain' }, 'POST'), restore, hosts)?.status, 415);
   const tunnel = allowedHostSet({ server: { host: '127.0.0.1', allowedHosts: ['jarvis.example.com'] } }, 8787);
   assert.equal(originProblem(req({ host: 'jarvis.example.com' }), api, tunnel), null);
   assert.equal(originProblem(req({ host: 'jarvis.example.com:8787' }), api, tunnel), null);
+});
+
+
+test('transcribeAudio posts the clip as multipart and returns text', async () => {
+  const http = await import('node:http');
+  let seen;
+  const srv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    seen = { type: req.headers['content-type'], body: Buffer.concat(chunks).toString('latin1') };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ text: ' hello ' }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const cfg = { model: { baseUrl: 'http://localhost:11434/v1' }, voice: { transcribeBaseUrl: 'http://127.0.0.1:' + srv.address().port + '/v1', transcribeModel: 'test-model', language: 'en' } };
+    const out = await transcribeAudio(cfg, Buffer.from('fake-audio'), { mimeType: 'audio/webm' });
+    assert.equal(out.text, 'hello');
+    assert.equal(out.model, 'test-model');
+    assert.match(seen.type, /^multipart\/form-data; boundary=/);
+    assert.match(seen.body, /name="model"/);
+    assert.match(seen.body, /test-model/);
+    assert.match(seen.body, /name="file"/);
+  } finally { srv.close(); }
+});
+
+test('local Whisper validates its model before starting Python', async () => {
+  const cfg = { voice: { transcribeEngine: 'local', localModel: 'bad model', language: 'en' } };
+  await assert.rejects(transcribeAudio(cfg, Buffer.from('fake-audio')), /model names/);
 });
 
 test('token is accepted from cookie, header or bearer only', () => {
@@ -108,7 +151,7 @@ test('questions: Telegram buttons, message mapping and answer', async () => {
   assert.equal(await free, 'A custom answer');
 });
 
-test('approvals: Telegram keyboard says Yes and No', async () => {
+test('approvals: Telegram keyboard offers once, session, always and deny', async () => {
   const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
   let sent;
   const ctx = {
@@ -124,11 +167,47 @@ test('approvals: Telegram keyboard says Yes and No', async () => {
   };
   const run = requireApproval(ctx, 'shell', 'Run: node --version');
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(sent.opts.replyMarkup.inline_keyboard[0].map((b) => b.text), ['Yes', 'No']);
-  assert.match(sent.opts.replyMarkup.inline_keyboard[0][0].callback_data, new RegExp('^approval:' + listApprovals()[0].id + ':[a-f0-9]{16}:yes$'));
-  resolveApproval(listApprovals()[0].id, true);
+  assert.deepEqual(sent.opts.replyMarkup.inline_keyboard.flat().map((b) => b.text), ['Once', 'This session', 'Always', 'Deny']);
+  assert.match(sent.opts.replyMarkup.inline_keyboard[0][0].callback_data, new RegExp('^approval:' + listApprovals()[0].id + ':[a-f0-9]{16}:once$'));
+  resolveApproval(listApprovals()[0].id, 'once');
   await run;
 });
+test('approvals: session scope stops repeat prompts for the same action', async () => {
+  clearApprovalGrants();
+  const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
+  let requests = 0;
+  const ctx = {
+    cfg,
+    sessionId: 4242,
+    telegram: { ready: () => true, send: () => { requests += 1; return Promise.resolve(); } }
+  };
+  const first = requireApproval(ctx, 'shell', 'Run: npm test', 'shell:npm', 'Shell · npm');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests, 1);
+  assert.equal(listApprovals()[0].scope, 'shell:npm');
+  resolveApproval(listApprovals()[0].id, 'session');
+  await first;
+  const second = ctx.telegram.ready() ? requireApproval(ctx, 'shell', 'Run: npm run build', 'shell:npm', 'Shell · npm') : Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests, 1, 'a session grant does not ask again');
+  await second;
+  clearApprovalGrants();
+});
+
+test('approvals: always scope persists across sessions until cleared', async () => {
+  clearApprovalGrants();
+  const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
+  const first = requireApproval({ cfg, sessionId: 5151 }, 'shell', 'Run: git status', 'shell:git', 'Shell · git');
+  await new Promise((resolve) => setImmediate(resolve));
+  resolveApproval(listApprovals()[0].id, 'always');
+  await first;
+  assert.deepEqual(approvalGrants().always, ['shell:git']);
+  await requireApproval({ cfg, sessionId: 6161 }, 'shell', 'Run: git log', 'shell:git', 'Shell · git');
+  assert.equal(listApprovals().length, 0, 'an always grant does not ask again in another session');
+  clearApprovalGrants();
+  assert.deepEqual(approvalGrants().always, []);
+});
+
 test('a model-supplied confirm=true does not skip approval', async () => {
   const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
   let requestedId = null;
@@ -138,6 +217,69 @@ test('a model-supplied confirm=true does not skip approval', async () => {
   assert.ok(requestedId, 'approval was requested even though confirm=true was passed');
   resolveApproval(requestedId, false);
   assert.match(await run, /^ERROR: Not approved/);
+});
+
+test('checkpoints: write, edit, diff and undo restore the previous file', async () => {
+  const cfg = loadConfig();
+  cfg.safety.requireApproval = false;
+  cfg.safety.approveShell = false;
+  const ctx = { cfg, sessionId: 9090, goalId: null, turnId: 'test', emit: () => {} };
+  const rel = '.checkpoint-test-' + process.pid + '.txt';
+  const abs = path.join(cfg.safety.workspace, rel);
+  try {
+    assert.match(await executeTool('write_file', { path: rel, content: 'one\n' }, ctx), /checkpoint #\d+/);
+    const before = listCheckpoints(1)[0];
+    assert.equal(before.rel, rel);
+    assert.match(await executeTool('edit_file', { path: rel, old_string: 'one', new_string: 'two' }, ctx), /checkpoint #\d+/);
+    assert.equal(fs.readFileSync(abs, 'utf8'), 'two\n');
+    const edit = listCheckpoints(1)[0];
+    assert.equal(edit.tool, 'edit_file');
+    const out = undoCheckpoint(edit.id, cfg, { sessionId: 9090 });
+    assert.equal(out.undone, true);
+    assert.equal(fs.readFileSync(abs, 'utf8'), 'one\n');
+    assert.throws(() => undoCheckpoint(edit.id, cfg, { sessionId: 9090 }), /already undone/);
+    fs.writeFileSync(abs, 'user change\n', 'utf8');
+    assert.throws(() => undoCheckpoint(before.id, cfg, { sessionId: 9090 }), /changed since this checkpoint/);
+    fs.writeFileSync(abs, 'one\n', 'utf8');
+    undoCheckpoint(before.id, cfg, { sessionId: 9090 });
+    assert.equal(fs.existsSync(abs), false);
+  } finally {
+    try { fs.unlinkSync(abs); } catch {}
+  }
+});
+
+test('audit: secret-like keys are redacted at every depth', () => {
+  const out = auditArgs({
+    api_key: 'sk-live',
+    headers: { Authorization: 'Bearer abc', 'X-Trace': 'ok' },
+    body: { password: 'hunter2', nested: { cookie: 'session=1', note: 'keep' } },
+    text: 'visible'
+  });
+  assert.equal(out.api_key, '[redacted]');
+  assert.equal(out.headers.Authorization, '[redacted]');
+  assert.equal(out.headers['X-Trace'], 'ok');
+  assert.equal(out.body.password, '[redacted]');
+  assert.equal(out.body.nested.cookie, '[redacted]');
+  assert.equal(out.body.nested.note, 'keep');
+  assert.equal(out.text, 'visible');
+});
+
+test('budget: turn tokens and cost stop before the next model call', () => {
+  const cfg = loadConfig();
+  cfg.agent.turnTokenBudget = 100;
+  cfg.agent.turnCostBudget = 0.01;
+  cfg.agent.missionTokenBudget = 0;
+  cfg.agent.missionCostBudget = 0;
+  const agent = new Agent(cfg);
+  agent.current.tokens = 99;
+  agent.current.cost = 0;
+  assert.equal(agent.budgetStop(null), null);
+  agent.current.tokens = 100;
+  assert.equal(agent.budgetStop(null).kind, 'tokens');
+  agent.current.tokens = 50;
+  agent.current.cost = 0.01;
+  assert.equal(agent.budgetStop(null).kind, 'cost');
+  assert.ok(agent.outputCap(null) >= 0);
 });
 
 test('automation schedules compute local interval, daily and weekly runs', () => {

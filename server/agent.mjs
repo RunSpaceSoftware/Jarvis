@@ -16,6 +16,22 @@ bus.setMaxListeners(100);
 
 // Output from tools that read outside content is fenced so the model treats it as data.
 const UNTRUSTED_TOOLS = new Set(['web_fetch', 'web_search', 'browser', 'google', 'read_document', 'see_image', 'github', 'http_request']);
+const SECRET_ARG_RE = /(api[-_]?key|token|password|secret|authorization|cookie)/i;
+function auditValue(value, key = '', depth = 0) {
+  if (SECRET_ARG_RE.test(key)) return '[redacted]';
+  if (depth > 5) return '[too deep]';
+  if (Array.isArray(value)) return value.slice(0, 50).map((v) => auditValue(v, '', depth + 1));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value).slice(0, 50)) out[k] = auditValue(v, k, depth + 1);
+    return out;
+  }
+  return typeof value === 'string' ? value.slice(0, 500) : value;
+}
+export function auditArgs(args) {
+  return auditValue(args);
+}
+
 const fenceUntrusted = (name, content) => {
   const text = String(content ?? '');
   if (!(UNTRUSTED_TOOLS.has(name) || String(name || '').startsWith('mcp__'))) return text;
@@ -44,7 +60,8 @@ export class Agent {
     this.timer = null;
     this.heartbeatTimer = null;
     this.telegram = null;
-    this.current = { goalId: null, step: 0, toolCalls: 0, tokens: 0, startedAt: 0, sources: [] };
+    this.current = { goalId: null, step: 0, toolCalls: 0, tokens: 0, cost: 0, turnId: 0, startedAt: 0, sources: [] };
+    this.turnSeq = 0;
     this.mode = 'idle';
     this.detail = 'Online';
     this.lastError = '';
@@ -86,6 +103,8 @@ export class Agent {
       step: this.current.step,
       toolCalls: this.current.toolCalls,
       tokens: this.current.tokens,
+      cost: this.current.cost,
+      turnId: this.current.turnId,
       goalId: this.current.goalId,
       automationId: this.current.automationId || null,
       queued: this.pending.length + this.autoQueue.length,
@@ -320,35 +339,124 @@ export class Agent {
     return result;
   }
 
+  budgetState(goal) {
+    const cfg = this.cfg;
+    const mission = goal ? store.spendTotals(goal.id) : { tokens: 0, cost: 0 };
+    return {
+      turnTokens: this.current.tokens,
+      turnCost: this.current.cost,
+      missionTokens: mission.tokens,
+      missionCost: mission.cost
+    };
+  }
+
+  budgetStop(goal) {
+    const a = this.cfg.agent;
+    const used = this.budgetState(goal);
+    const checks = [
+      ['turn', 'tokens', used.turnTokens, Number(a.turnTokenBudget) || 0],
+      ['turn', 'cost', used.turnCost, Number(a.turnCostBudget) || 0],
+      ['mission', 'tokens', used.missionTokens, goal ? Number(a.missionTokenBudget) || 0 : 0],
+      ['mission', 'cost', used.missionCost, goal ? Number(a.missionCostBudget) || 0 : 0]
+    ];
+    for (const [scope, kind, spent, limit] of checks) {
+      if (limit > 0 && spent >= limit) return { scope, kind, spent, limit };
+    }
+    return null;
+  }
+
+  outputCap(goal, blocked) {
+    const a = this.cfg.agent;
+    let cap = 0;
+    if (Number(a.turnTokenBudget) > 0) cap = Number(a.turnTokenBudget) - this.current.tokens;
+    if (goal && Number(a.missionTokenBudget) > 0) {
+      const left = Number(a.missionTokenBudget) - store.spendTotals(goal.id).tokens;
+      cap = cap > 0 ? Math.min(cap, left) : left;
+    }
+    if (blocked) return 64;
+    if (!cap) return undefined;
+    return Math.max(64, Math.floor(cap));
+  }
+
+  accountUsage(res, { goal, turnId, step, messages }) {
+    const usage = res.usage || {};
+    const content = String(res.content || '');
+    const prompt = Math.max(0, Math.round(Number(usage.prompt_tokens ?? usage.input_tokens) || estimateTokens(JSON.stringify(messages))));
+    const completion = Math.max(0, Math.round(Number(usage.completion_tokens ?? usage.output_tokens) || estimateTokens(content)));
+    const total = Math.max(prompt + completion, Math.round(Number(usage.total_tokens) || 0));
+    const inPrice = Math.max(0, Number(this.cfg.model.inputPricePerMTok) || 0);
+    const outPrice = Math.max(0, Number(this.cfg.model.outputPricePerMTok) || 0);
+    const cost = (prompt / 1_000_000) * inPrice + (completion / 1_000_000) * outPrice;
+    this.current.tokens += total;
+    this.current.cost += cost;
+    const saved = store.addSpend({
+      sessionId: this.sessionId, goalId: goal?.id ?? null, turnId, model: this.cfg.model.model,
+      promptTokens: prompt, completionTokens: completion, totalTokens: total, cost,
+      note: 'Turn ' + turnId + ' · step ' + step
+    });
+    this.emit('spend', {
+      ...saved, turnId, goalId: goal?.id ?? null, model: this.cfg.model.model,
+      turnTokens: this.current.tokens, turnCost: this.current.cost, note: 'Turn ' + turnId + ' · step ' + step
+    });
+    return saved;
+  }
+
+  budgetNote(blocked, goal) {
+    const label = blocked.scope === 'mission' ? 'Mission' : 'Turn';
+    const amount = blocked.kind === 'cost'
+      ? '$' + Number(blocked.spent).toFixed(4) + ' / $' + Number(blocked.limit).toFixed(4)
+      : Math.round(blocked.spent) + ' / ' + Math.round(blocked.limit) + ' tokens';
+    const note = '⏹ ' + label + ' ' + blocked.kind + ' budget reached (' + amount + '). Stopped before another model call. ' +
+      (blocked.scope === 'mission' ? 'Mission paused; raise its budget in Settings to continue.' : 'The next message starts a new turn.');
+    const stored = store.addMessage(this.sessionId, { role: 'assistant', content: note });
+    this.emit('message', { message: stored });
+    this.emit('budget', { ...blocked, goalId: goal?.id ?? null, text: note });
+    store.addEvent('budget', note);
+    if (blocked.scope === 'mission' && goal) {
+      const updated = store.updateGoal(goal.id, { status: 'paused', note, next_wake: 0 });
+      if (updated) this.emit('goal', updated);
+    }
+    return note;
+  }
+
   async turn({ batch, goal }) {
     const cfg = this.cfg;
     const controller = new AbortController();
     this.abortController = controller;
     const signal = controller.signal;
+    const turnId = ++this.turnSeq;
+    this.current.turnId = turnId;
+    this.current.step = 0;
+    this.current.toolCalls = 0;
+    this.current.tokens = 0;
+    this.current.cost = 0;
     this.setMode('working', goal ? 'Mission #' + goal.id + ': ' + goal.title : 'Thinking');
-    this.emit('turn_start', { goalId: goal?.id ?? null, sources: this.current.sources });
+    this.emit('turn_start', { goalId: goal?.id ?? null, turnId, sources: this.current.sources });
     const messages = await this.buildContext(goal, batch, signal);
     const seen = new Set(batch.map((m) => m.id));
     let finalContent = '';
     let steps = 0;
     let toolCalls = 0;
     let aborted = false;
+    let budgetHit = null;
     const maxSteps = Math.max(1, Number(cfg.agent.maxStepsPerTurn) || 30);
     try {
       for (; steps < maxSteps; steps++) {
         this.drainSteering(messages, seen);
         if (signal.aborted) { aborted = true; break; }
+        budgetHit = this.budgetStop(goal);
+        if (budgetHit) break;
         this.current.step = steps + 1;
         this.emit('state', this.snapshot());
         const tools = [...TOOL_DEFS, ...this.mcp.toolDefs()];
         let res;
         try {
-          res = await chat(cfg, { messages, tools, signal, onDelta: (text) => this.emit('delta', { text }) });
+          res = await chat(cfg, { messages, tools, signal, maxTokens: this.outputCap(goal), onDelta: (text) => this.emit('delta', { text }) });
         } catch (err) {
           if (err.name === 'AbortError') { aborted = true; break; }
           throw err;
         }
-        if (res.usage?.total_tokens) this.current.tokens += res.usage.total_tokens;
+        this.accountUsage(res, { goal, turnId, step: steps + 1, messages });
         const content = res.content || '';
         finalContent += content;
         const calls = res.toolCalls || [];
@@ -366,14 +474,24 @@ export class Agent {
           try { args = JSON.parse(call.function?.arguments || '{}'); }
           catch { args = {}; }
           this.emit('tool_start', { name, args, id: call.id });
+          const toolStarted = Date.now();
           const output = await executeTool(name, args, {
             cfg,
             mcp: this.mcp,
             signal,
             telegram: this.telegram,
+            sessionId: this.sessionId,
+            goalId: goal?.id ?? null,
+            turnId,
             emit: (type, payload) => this.emit(type, payload),
             scheduleWake: () => this.scheduleWake(),
             onGoalCreated: (g) => { this.emit('goal', g); this.scheduleWake(); }
+          });
+          store.addAudit({
+            actor: 'agent', sessionId: this.sessionId, goalId: goal?.id ?? null,
+            action: 'tool.' + (name || 'unknown'), target: name,
+            status: output.startsWith('ERROR:') ? 'error' : 'ok',
+            detail: truncate(output, 500), data: { args: auditArgs(args), durationMs: Date.now() - toolStarted }
           });
           toolCalls++;
           this.current.toolCalls = toolCalls;
@@ -391,7 +509,10 @@ export class Agent {
         }
         if (aborted) break;
       }
-      if (steps >= maxSteps && !aborted) {
+      if (budgetHit && !aborted) {
+        const note = this.budgetNote(budgetHit, goal);
+        finalContent += (finalContent ? '\n\n' : '') + note;
+      } else if (steps >= maxSteps && !aborted) {
         const note = '[Step budget reached — pausing this turn. Progress is saved; the mission will continue on the next wake-up.]';
         const stored = store.addMessage(this.sessionId, { role: 'assistant', content: note });
         this.emit('message', { message: stored });
@@ -415,9 +536,9 @@ export class Agent {
       }
       this.abortController = null;
     }
-    this.emit('turn_end', { goalId: goal?.id ?? null, steps, toolCalls, aborted });
+    this.emit('turn_end', { goalId: goal?.id ?? null, turnId, steps, toolCalls, aborted, tokens: this.current.tokens, cost: this.current.cost, budget: budgetHit });
     this.setMode('idle', goal ? 'Mission #' + goal.id + ' scheduled' : 'Standing by');
-    return { content: finalContent, steps, toolCalls, aborted };
+    return { content: finalContent, steps, toolCalls, aborted, tokens: this.current.tokens, cost: this.current.cost, budget: budgetHit };
   }
 
   async buildContext(goal, extra = [], signal = null) {
@@ -500,7 +621,7 @@ export class Agent {
       '- Message the user on Telegram only for meaningful progress, blockers, or completed missions. Do not spam.',
       '- Incoming Telegram images/documents are saved under telegram-inbox in the workspace. Use see_image for images and read_document for documents. Use send_telegram_file only when the user asks for a file.',
       '- Final answers: tight, concrete, no filler. Report what you did, what you found, and what is next.',
-      '- When speaking by voice, avoid long code blocks and markdown tables.',
+      '- Voice replies are spoken from your final answer. Lead with a short prose summary, then put code, commands, logs, URLs and tables after it; never rely on code being read aloud.',
       '- Never read, print or transmit secrets/ or API keys. If a task needs a secret, ask the user to provide it through Settings.',
       '',
       '## Missions',
