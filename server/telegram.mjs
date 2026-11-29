@@ -219,7 +219,7 @@ export class Telegram {
     const decision = text.match(/^\/(approve|deny)\s+(\d+)$/i);
     if (decision) {
       const yes = decision[1].toLowerCase() === 'approve';
-      const found = resolveApproval(Number(decision[2]), yes, 'telegram');
+      const found = resolveApproval(Number(decision[2]), yes ? 'once' : 'deny', 'telegram');
       await this.send(found ? (yes ? '✅ Approved #' : '🚫 Denied #') + decision[2] : 'No pending approval #' + decision[2], chatId);
       return;
     }
@@ -281,13 +281,13 @@ export class Telegram {
     const pairedUser = String(this.cfg.telegram.userId || '');
     if (pairedUser && String(query.from?.id || '') !== pairedUser) { await this.answerCallback(query.id, 'Not authorized'); return; }
     const data = String(query.data || '');
-    let match = data.match(/^approval:(\d+):([a-f0-9]{16}):(yes|no)$/);
+    let match = data.match(/^approval:(\d+):([a-f0-9]{16}):(once|session|always|deny)$/);
     if (match) {
       const request = getPending(Number(match[1]));
       if (!request || request.token !== match[2]) { await this.answerCallback(query.id, 'Already handled'); return; }
-      const yes = match[3] === 'yes';
-      const found = resolveApproval(request.id, yes, 'telegram');
-      await this.answerCallback(query.id, found ? (yes ? 'Approved' : 'Denied') : 'Already handled');
+      const decision = match[3];
+      const found = resolveApproval(request.id, decision, 'telegram');
+      await this.answerCallback(query.id, found ? (decision === 'deny' ? 'Denied' : 'Approved ' + decision) : 'Already handled');
       return;
     }
     match = data.match(/^ask:(\d+):([a-f0-9]{16}):(\d+)$/);

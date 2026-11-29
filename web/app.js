@@ -4,6 +4,11 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const state = {
   config: null,
   approvals: [],
+  audit: [],
+  spend: [],
+  spendTotals: null,
+  checkpoints: [],
+  grants: { session: [], always: [] },
   agent: { mode: 'idle', goals: [], mcp: [], skills: [], telegram: { state: 'off' }, uptime: 0 },
   goals: [],
   automations: [],
@@ -49,6 +54,7 @@ const VIEW_META = {
   missions: ['Missions', 'AUTONOMOUS GOALS'],
   automation: ['Automation', 'SCHEDULES & WEBHOOKS'],
   memory: ['Memory', 'LONG-TERM CONTEXT'],
+  audit: ['Audit & Spend', 'TRACE, COST & UNDO'],
   skills: ['Skills', 'PROCEDURAL KNOWLEDGE'],
   mcp: ['MCP Servers', 'EXTERNAL TOOLS'],
   settings: ['Settings', 'SYSTEM CONFIGURATION']
@@ -300,7 +306,7 @@ function renderHud() {
   $('#telSkills').textContent = (state.skills || []).length;
   $('#telMcp').textContent = (state.mcp || []).filter((m) => m.state === 'ready').length + '/' + (state.mcp || []).length;
   $('#telQueue').textContent = a.queued || 0;
-  $('#telTokens').textContent = (a.tokens || 0).toLocaleString();
+  $('#telTokens').textContent = (a.tokens || 0).toLocaleString() + (a.cost ? ' · ' + money(a.cost) : '');
   $('#telUptime').textContent = Math.floor((a.uptime || 0) / 60) + 'm';
   const input = $('#input');
   if (input) input.placeholder = busy ? 'Steer Jarvis while it works — it reads this at its next step…' : 'Tell Jarvis what to do…';
@@ -387,6 +393,27 @@ function handleEvent(event) {
       break;
     case 'tool_start': addToolChip(event); break;
     case 'tool_end': finishToolChip(event); break;
+    case 'spend': {
+      const row = {
+        ...event,
+        prompt_tokens: event.prompt_tokens ?? event.promptTokens ?? 0,
+        completion_tokens: event.completion_tokens ?? event.completionTokens ?? 0,
+        total_tokens: event.total_tokens ?? event.totalTokens ?? 0,
+        goal_id: event.goal_id ?? event.goalId ?? null
+      };
+      state.spend = [row, ...(state.spend || [])].slice(0, 100);
+      if (state.agent) {
+        state.agent.tokens = event.turnTokens ?? state.agent.tokens;
+        state.agent.cost = event.turnCost ?? state.agent.cost;
+      }
+      if (state.view === 'audit') { renderSpend(); refreshAudit().catch(() => {}); }
+      renderHud();
+      break;
+    }
+    case 'budget':
+      toast(event.text || 'Budget stop', true);
+      if (state.view === 'audit') refreshAudit().catch(() => {});
+      break;
     case 'turn_start': state.lastAssistant = ''; break;
     case 'turn_end':
       finalizeStream('');
@@ -465,6 +492,8 @@ function handleEvent(event) {
           kind: event.kind || 'approval',
           tool: event.tool,
           summary: event.summary,
+          scope: event.scope,
+          scopeLabel: event.scopeLabel,
           options: event.options || [],
           expiresAt: event.expiresAt
         });
@@ -492,10 +521,11 @@ function renderApprovals() {
           options.length ? '<div class="approval-options">' + options.map((option, index) => '<button class="btn" type="button" data-answer-option="' + index + '">' + escapeHtml(option) + '</button>').join('') + '</div>' : '',
           '<div class="answer-row"><input class="answer-input" data-answer-input maxlength="2000" placeholder="Type your answer..." autocomplete="off"><button class="btn primary" type="button" data-answer-submit>Send</button></div>'
         ].join('')
-      : '<div class="btn-row"><button class="btn primary" type="button" data-approval="approve">Approve</button><button class="btn danger" type="button" data-approval="deny">Deny</button></div>';
+      : '<div class="btn-row"><button class="btn primary" type="button" data-approval="approve" data-scope="once">Once</button><button class="btn" type="button" data-approval="approve" data-scope="session">This session</button><button class="btn" type="button" data-approval="approve" data-scope="always">Always</button><button class="btn danger" type="button" data-approval="deny" data-scope="deny">Deny</button></div>';
     return [
       '<div class="approval" data-id="' + id + '">',
       '<div class="approval-head"><b>' + (question ? 'Jarvis asks' : 'Approval needed') + '</b><span>' + escapeHtml(question ? '#' + id : a.tool) + '</span></div>',
+      a.scopeLabel ? '<div class="approval-scope">Allow for: ' + escapeHtml(a.scopeLabel) + '</div>' : '',
       '<div class="approval-body">' + escapeHtml(a.summary) + '</div>',
       actions,
       '</div>'
@@ -519,8 +549,12 @@ document.addEventListener('click', async (e) => {
     const id = Number(btn.closest('.approval')?.dataset.id);
     if (!id) return;
     btn.disabled = true;
-    try { await api('/api/approvals/' + id + '/' + btn.dataset.approval, { method: 'POST' }); }
-    catch (err) { btn.disabled = false; toast(err.message, true); }
+    try {
+      await api('/api/approvals/' + id + '/' + btn.dataset.approval, {
+        method: 'POST',
+        body: btn.dataset.approval === 'approve' ? { scope: btn.dataset.scope || 'once' } : {}
+      });
+    } catch (err) { btn.disabled = false; toast(err.message, true); }
     return;
   }
   const option = e.target.closest?.('[data-answer-option]');
@@ -822,6 +856,150 @@ function renderSystem() {
   $('#sysSkills').textContent = (state.skills || []).length;
 }
 
+function money(value) {
+  const n = Number(value) || 0;
+  return '$' + n.toFixed(n > 0 && n < 0.01 ? 6 : 4);
+}
+
+function shortTime(ts) {
+  try { return new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+  catch { return '—'; }
+}
+
+function renderSpendStats() {
+  const el = $('#spendStats');
+  if (!el) return;
+  const totals = state.spendTotals || { calls: 0, tokens: 0, cost: 0, promptTokens: 0, completionTokens: 0 };
+  const a = state.config?.agent || {};
+  const budgetBits = [];
+  if (Number(a.turnTokenBudget) > 0) budgetBits.push('turn ' + Number(a.turnTokenBudget).toLocaleString() + ' tok');
+  if (Number(a.missionTokenBudget) > 0) budgetBits.push('mission ' + Number(a.missionTokenBudget).toLocaleString() + ' tok');
+  if (Number(a.turnCostBudget) > 0) budgetBits.push('turn ' + money(a.turnCostBudget));
+  if (Number(a.missionCostBudget) > 0) budgetBits.push('mission ' + money(a.missionCostBudget));
+  el.innerHTML = [
+    '<div class="audit-stat"><span>Calls</span><b>' + Number(totals.calls || 0).toLocaleString() + '</b><small>model requests</small></div>',
+    '<div class="audit-stat"><span>Tokens</span><b>' + Number(totals.tokens || 0).toLocaleString() + '</b><small>' + Number(totals.promptTokens || 0).toLocaleString() + ' in · ' + Number(totals.completionTokens || 0).toLocaleString() + ' out</small></div>',
+    '<div class="audit-stat"><span>Estimated cost</span><b>' + money(totals.cost) + '</b><small>using configured prices</small></div>',
+    '<div class="audit-stat"><span>Budgets</span><b>' + (budgetBits.length ? 'on' : 'off') + '</b><small>' + escapeHtml(budgetBits.join(' · ') || 'No hard stop') + '</small></div>'
+  ].join('');
+}
+
+function renderSpend() {
+  const el = $('#spendList');
+  if (!el) return;
+  const rows = state.spend || [];
+  $('#spendCount').textContent = String(rows.length);
+  el.innerHTML = rows.length ? rows.map((r) => {
+    const bits = [];
+    if (Number(r.prompt_tokens)) bits.push(Number(r.prompt_tokens).toLocaleString() + ' in');
+    if (Number(r.completion_tokens)) bits.push(Number(r.completion_tokens).toLocaleString() + ' out');
+    return [
+      '<div class="audit-row">',
+      '<span class="when">' + escapeHtml(shortTime(r.at)) + '</span>',
+      '<span class="kind">' + escapeHtml(r.model || 'model') + '</span>',
+      '<span class="what">' + escapeHtml(r.note || 'model call') + (bits.length ? ' <small>' + escapeHtml(bits.join(' · ')) + '</small>' : '') + (r.goal_id ? ' <small>mission #' + Number(r.goal_id) + '</small>' : '') + '</span>',
+      '<span class="amount">' + Number(r.total_tokens || 0).toLocaleString() + ' tok<br>' + money(r.cost) + '</span>',
+      '</div>'
+    ].join('');
+  }).join('') : '<div class="audit-empty">No model spend recorded yet.</div>';
+}
+
+function renderAuditList() {
+  const el = $('#auditList');
+  if (!el) return;
+  const rows = state.audit || [];
+  $('#auditCount').textContent = String(rows.length);
+  el.innerHTML = rows.length ? rows.map((a) => {
+    const detail = String(a.detail || '').replace(/\s+/g, ' ').trim();
+    return [
+      '<div class="audit-row">',
+      '<span class="when">' + escapeHtml(shortTime(a.at)) + '</span>',
+      '<span class="kind">' + escapeHtml(a.action || 'event') + '</span>',
+      '<span class="what">' + escapeHtml(a.target || '—') + (detail ? ' <small>' + escapeHtml(detail.slice(0, 150)) + '</small>' : '') + '</span>',
+      '<span class="amount">' + escapeHtml(a.status || 'ok') + '</span>',
+      '</div>'
+    ].join('');
+  }).join('') : '<div class="audit-empty">No audit records yet.</div>';
+}
+
+function renderCheckpoints() {
+  const el = $('#checkpointList');
+  if (!el) return;
+  const rows = state.checkpoints || [];
+  $('#checkpointCount').textContent = String(rows.length);
+  el.innerHTML = rows.length ? rows.map((c) => [
+    '<div class="checkpoint" data-cp="' + Number(c.id) + '">',
+    '<div class="checkpoint-head"><b>' + escapeHtml(c.rel || c.path) + '</b><div class="checkpoint-actions">',
+    c.undone ? '<span class="tag">undone</span>' : '<button class="mini" type="button" data-cp-diff="' + Number(c.id) + '">Diff</button><button class="mini" type="button" data-cp-undo="' + Number(c.id) + '">Undo</button>',
+    '</div></div>',
+    '<div class="checkpoint-meta">#' + Number(c.id) + ' · ' + escapeHtml(c.tool) + ' · ' + escapeHtml(shortTime(c.at)) + (c.created ? ' · created' : '') + '</div>',
+    '</div>'
+  ].join('')).join('') : '<div class="audit-empty">No file checkpoints yet. Jarvis snapshots files before write_file and edit_file.</div>';
+}
+
+function diffHtml(diff) {
+  const lines = ['<span class="ctx">@@ line ' + Number(diff.startLine || 1) + ' @@</span>'];
+  for (const line of diff.removed || []) lines.push('<span class="del">- ' + escapeHtml(line) + '</span>');
+  for (const line of diff.added || []) lines.push('<span class="add">+ ' + escapeHtml(line) + '</span>');
+  if (diff.truncated) lines.push('<span class="ctx">… diff truncated</span>');
+  return '<pre class="diff">' + lines.join('') + '</pre>';
+}
+
+async function refreshAudit() {
+  const [audit, spend, checkpoints] = await Promise.all([
+    api('/api/audit?limit=250'),
+    api('/api/spend?limit=100'),
+    api('/api/checkpoints')
+  ]);
+  state.audit = audit.audit || [];
+  state.spend = spend.spend || [];
+  state.spendTotals = spend.totals || null;
+  state.checkpoints = checkpoints.checkpoints || [];
+  renderSpendStats();
+  renderSpend();
+  renderAuditList();
+  renderCheckpoints();
+  refreshGrants().catch(() => {});
+}
+
+async function refreshGrants() {
+  try {
+    const data = await api('/api/approvals/grants');
+    state.grants = { session: data.session || [], always: data.always || [] };
+    const el = $('#grantCount');
+    if (el) el.textContent = String(state.grants.session.length + state.grants.always.length);
+  } catch {}
+}
+
+async function showCheckpointDiff(id) {
+  const card = $('.checkpoint[data-cp="' + Number(id) + '"]');
+  if (!card) return;
+  const existing = card.querySelector('.diff');
+  if (existing) { existing.remove(); return; }
+  try {
+    const data = await api('/api/checkpoints/' + Number(id));
+    card.insertAdjacentHTML('beforeend', diffHtml(data.checkpoint.diff || {}));
+  } catch (err) { toast(err.message, true); }
+}
+
+async function undoCheckpointFromUi(id) {
+  if (!window.confirm('Restore this file to its state before checkpoint #' + Number(id) + '?')) return;
+  try {
+    const data = await api('/api/checkpoints/' + Number(id) + '/undo', { method: 'POST' });
+    toast('Restored ' + (data.rel || 'file'));
+    await refreshAudit();
+  } catch (err) { toast(err.message, true); }
+}
+
+function downloadUrl(url) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function hydrateSettings() {
   const c = state.config;
   if (!c) return;
@@ -835,6 +1013,12 @@ function hydrateSettings() {
   val('#cfgInterval', c.agent.autonomyIntervalSec);
   val('#cfgSteps', c.agent.maxStepsPerTurn);
   val('#cfgMaxRuns', c.agent.maxGoalRuns);
+  val('#cfgTurnTokens', c.agent.turnTokenBudget || 0);
+  val('#cfgMissionTokens', c.agent.missionTokenBudget || 0);
+  val('#cfgTurnCost', c.agent.turnCostBudget || 0);
+  val('#cfgMissionCost', c.agent.missionCostBudget || 0);
+  val('#cfgInputPrice', c.model.inputPricePerMTok || 0);
+  val('#cfgOutputPrice', c.model.outputPricePerMTok || 0);
   val('#cfgUser', c.user);
   val('#cfgWorkspace', c.safety.workspace);
   val('#cfgAllowed', (c.safety.allowedCommands || []).join('\n'));
@@ -881,6 +1065,7 @@ function hydrateSettings() {
   $('#tgPairCode').value = tg.pairCode || '—';
   $('#tgPairHint').innerHTML = tg.paired ? 'Paired with chat ' + escapeHtml(tg.chatId || '') + '. Reply on Telegram any time to steer.' : 'On your phone, open the bot and send <code>/pair ' + escapeHtml(tg.pairCode || '______') + '</code>';
   $('#composerNote').textContent = c.model.configured ? '' : 'No model key — add one in Settings';
+  refreshGrants().catch(() => {});
   renderSystem();
 }
 
@@ -902,13 +1087,19 @@ async function saveSettings() {
       temperature: Math.max(0, Math.min(2, num('#cfgTemp', fallback.model.temperature ?? 0.6))),
       maxTokens: num('#cfgMaxTokens', fallback.model.maxTokens ?? 4096, 64),
       contextMessages: num('#cfgContext', fallback.model.contextMessages ?? 40, 6),
-      compactAfter: num('#cfgCompact', fallback.model.compactAfter ?? 60, 20)
+      compactAfter: num('#cfgCompact', fallback.model.compactAfter ?? 60, 20),
+      inputPricePerMTok: num('#cfgInputPrice', fallback.model.inputPricePerMTok ?? 0, 0),
+      outputPricePerMTok: num('#cfgOutputPrice', fallback.model.outputPricePerMTok ?? 0, 0)
     },
     agent: {
       autopilot: $('#cfgAutopilot').checked,
       autonomyIntervalSec: num('#cfgInterval', fallback.agent.autonomyIntervalSec ?? 180, 30),
       maxStepsPerTurn: num('#cfgSteps', fallback.agent.maxStepsPerTurn ?? 30, 1),
-      maxGoalRuns: num('#cfgMaxRuns', fallback.agent.maxGoalRuns ?? 200, 1)
+      maxGoalRuns: num('#cfgMaxRuns', fallback.agent.maxGoalRuns ?? 200, 1),
+      turnTokenBudget: num('#cfgTurnTokens', fallback.agent.turnTokenBudget ?? 0, 0),
+      missionTokenBudget: num('#cfgMissionTokens', fallback.agent.missionTokenBudget ?? 0, 0),
+      turnCostBudget: num('#cfgTurnCost', fallback.agent.turnCostBudget ?? 0, 0),
+      missionCostBudget: num('#cfgMissionCost', fallback.agent.missionCostBudget ?? 0, 0)
     },
     telegram: { enabled: $('#cfgTgEnabled').checked, updateMinutes: num('#cfgTgMinutes', fallback.telegram.updateMinutes ?? 3, 0), voiceReplies: $('#cfgTgVoice').checked },
     voice: { wakeWord: $('#cfgWakeWord').value.trim() || 'jarvis', autoSpeak: $('#cfgAutoSpeak').checked, name: $('#cfgVoice').value, transcribeEngine: $('#cfgSttEngine').value, transcribeModel: $('#cfgSttModel').value.trim() || 'gpt-4o-mini-transcribe', transcribeBaseUrl: $('#cfgSttBase').value.trim() || 'https://api.openai.com/v1', localModel: $('#cfgLocalModel').value.trim() || 'base.en', language: $('#cfgSttLang').value.trim() || 'en' },
@@ -1583,6 +1774,7 @@ function setView(view) {
     refreshAutomations().catch((err) => toast(err.message, true));
   }
   if (view === 'memory') refreshMemories().catch((err) => toast(err.message, true));
+  if (view === 'audit') refreshAudit().catch((err) => toast(err.message, true));
   if (view === 'skills') {
     api('/api/skills').then((data) => { state.skills = data.skills || []; renderSkills(); }).catch(() => {});
   }
@@ -1853,6 +2045,36 @@ function bindEvents() {
   $('#mcpList').addEventListener('click', (e) => {
     const b = e.target.closest('[data-mcp-restart], [data-mcp-remove]');
     if (b) handleMcpRow(b);
+  });
+  $('#refreshAudit').addEventListener('click', () => refreshAudit().catch((err) => toast(err.message, true)));
+  $('#checkpointList').addEventListener('click', (e) => {
+    const diff = e.target.closest('[data-cp-diff]');
+    if (diff) return showCheckpointDiff(Number(diff.dataset.cpDiff));
+    const undo = e.target.closest('[data-cp-undo]');
+    if (undo) return undoCheckpointFromUi(Number(undo.dataset.cpUndo));
+  });
+  $('#backupBtn').addEventListener('click', () => downloadUrl('/api/backup'));
+  $('#exportBtn').addEventListener('click', () => downloadUrl('/api/export'));
+  $('#restoreBtn').addEventListener('click', async () => {
+    const file = $('#restoreFile').files?.[0];
+    if (!file) return toast('Choose a .db backup first', true);
+    if (!window.confirm('Replace the current database with ' + file.name + '? A safety copy is kept.')) return;
+    try {
+      const res = await fetch('/api/restore', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) throw new Error(data.error || 'Restore failed');
+      toast('Restored. Reloading…');
+      setTimeout(() => window.location.reload(), 700);
+    } catch (err) { toast(err.message, true); }
+  });
+  $('#clearGrants').addEventListener('click', async () => {
+    if (!window.confirm('Forget every session and always-allow approval?')) return;
+    try {
+      const data = await api('/api/approvals/grants', { method: 'DELETE' });
+      state.grants = { session: data.session || [], always: data.always || [] };
+      $('#grantCount').textContent = '0';
+      toast('Remembered approvals cleared');
+    } catch (err) { toast(err.message, true); }
   });
   $('#saveConfig').addEventListener('click', saveSettings);
   $('#saveModelKey').addEventListener('click', saveModelKey);

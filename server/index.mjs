@@ -8,8 +8,8 @@ import * as store from './store.mjs';
 import { Agent, bus } from './agent.mjs';
 import { Telegram } from './telegram.mjs';
 import { listSkills, loadSkills, getSkill } from './skills.mjs';
-import { allowedCommands } from './tools.mjs';
-import { listApprovals, resolveApproval, answerQuestion } from './approvals.mjs';
+import { allowedCommands, undoCheckpoint } from './tools.mjs';
+import { listApprovals, resolveApproval, answerQuestion, approvalGrants, clearApprovalGrants } from './approvals.mjs';
 import { loadToken, allowedHostSet, originProblem, tokenOk, linkTokenOk, sessionCookie } from './auth.mjs';
 import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
 import { transcribeAudio, MAX_TRANSCRIBE_BYTES } from './transcribe.mjs';
@@ -115,6 +115,24 @@ async function readJson(req) {
 
 function automationOut(a) {
   return a ? { ...a, description: describeAutomation(a), webhookPath: a.kind === 'webhook' ? '/hook/' + a.token : '' } : null;
+}
+
+function checkpointDiff(before, after) {
+  const a = String(before ?? '').split('\n');
+  const b = String(after ?? '').split('\n');
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+  const removed = a.slice(start, endA);
+  const added = b.slice(start, endB);
+  return {
+    startLine: start + 1,
+    removed: removed.slice(0, 400),
+    added: added.slice(0, 400),
+    truncated: removed.length > 400 || added.length > 400
+  };
 }
 
 async function handleWebhook(req, res, url) {
@@ -532,10 +550,18 @@ async function api(req, res, url) {
     }
   }
 
-  if (url.pathname === '/api/approvals' && method === 'GET') return sendJson(res, 200, { ok: true, approvals: listApprovals() });
+  if (url.pathname === '/api/approvals' && method === 'GET') return sendJson(res, 200, { ok: true, approvals: listApprovals(), grants: approvalGrants() });
+  if (url.pathname === '/api/approvals/grants' && method === 'GET') return sendJson(res, 200, { ok: true, ...approvalGrants() });
+  if (url.pathname === '/api/approvals/grants' && method === 'DELETE') {
+    clearApprovalGrants();
+    store.addAudit({ actor: 'user', action: 'approval.grants_cleared', target: 'approvals', status: 'ok' });
+    return sendJson(res, 200, { ok: true, ...approvalGrants() });
+  }
   if (parts[0] === 'api' && parts[1] === 'approvals' && parts[2] && (parts[3] === 'approve' || parts[3] === 'deny') && method === 'POST') {
-    const found = resolveApproval(Number(parts[2]), parts[3] === 'approve', 'interface');
-    return found ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { ok: false, error: 'No pending approval with that id' });
+    const body = await readJson(req).catch(() => ({}));
+    const decision = parts[3] === 'deny' ? 'deny' : (['once', 'session', 'always'].includes(body.scope) ? body.scope : 'once');
+    const found = resolveApproval(Number(parts[2]), decision, 'interface');
+    return found ? sendJson(res, 200, { ok: true, decision }) : sendJson(res, 404, { ok: false, error: 'No pending approval with that id' });
   }
   if (parts[0] === 'api' && parts[1] === 'approvals' && parts[2] && parts[3] === 'answer' && method === 'POST') {
     const body = await readJson(req);
@@ -543,6 +569,78 @@ async function api(req, res, url) {
     if (!answer) return sendJson(res, 400, { ok: false, error: 'answer is required' });
     const found = answerQuestion(Number(parts[2]), answer, 'interface');
     return found ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { ok: false, error: 'No pending question with that id' });
+  }
+
+  if (url.pathname === '/api/audit' && method === 'GET') {
+    const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 250));
+    return sendJson(res, 200, { ok: true, audit: store.listAudit(limit) });
+  }
+  if (url.pathname === '/api/spend' && method === 'GET') {
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+    const goalId = Number(url.searchParams.get('goalId')) || null;
+    return sendJson(res, 200, { ok: true, spend: store.listSpend(limit, goalId), totals: store.spendTotals(goalId) });
+  }
+  if (url.pathname === '/api/checkpoints' && method === 'GET') {
+    return sendJson(res, 200, { ok: true, checkpoints: store.listCheckpoints(100) });
+  }
+  if (parts[0] === 'api' && parts[1] === 'checkpoints' && parts[2] && method === 'GET') {
+    const cp = store.getCheckpoint(Number(parts[2]));
+    if (!cp) return sendJson(res, 404, { ok: false, error: 'Checkpoint not found' });
+    return sendJson(res, 200, { ok: true, checkpoint: { ...cp, diff: checkpointDiff(cp.before, cp.after) } });
+  }
+  if (parts[0] === 'api' && parts[1] === 'checkpoints' && parts[2] && parts[3] === 'undo' && method === 'POST') {
+    try {
+      const result = undoCheckpoint(Number(parts[2]), cfg, { sessionId: agent.sessionId });
+      return sendJson(res, 200, { ok: true, ...result });
+    } catch (err) {
+      return sendJson(res, 409, { ok: false, error: err.message });
+    }
+  }
+
+  if (url.pathname === '/api/backup' && method === 'GET') {
+    const name = 'jarvis-backup-' + new Date().toISOString().replace(/[:.]/g, '-') + '.db';
+    const file = path.join(DATA_DIR, name);
+    try {
+      store.backupDatabase(file);
+      const data = fs.readFileSync(file);
+      store.addAudit({ actor: 'user', action: 'data.backup', target: name, status: 'ok', detail: data.length + ' bytes' });
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/vnd.sqlite3', 'Content-Disposition': 'attachment; filename="' + name + '"', 'Content-Length': data.length, 'Cache-Control': 'no-store' });
+      return res.end(data);
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: 'Backup failed: ' + err.message });
+    } finally {
+      try { fs.rmSync(file, { force: true }); } catch {}
+    }
+  }
+  if (url.pathname === '/api/export' && method === 'GET') {
+    const name = 'jarvis-export-' + new Date().toISOString().slice(0, 10) + '.json';
+    const payload = { ...store.exportData(), config: publicConfig(cfg) };
+    const data = Buffer.from(JSON.stringify(payload, null, 2));
+    store.addAudit({ actor: 'user', action: 'data.export', target: name, status: 'ok', detail: data.length + ' bytes' });
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': 'attachment; filename="' + name + '"', 'Content-Length': data.length, 'Cache-Control': 'no-store' });
+    return res.end(data);
+  }
+  if (url.pathname === '/api/restore' && method === 'POST') {
+    if (agent.pumping) return sendJson(res, 409, { ok: false, error: 'Stop the current turn before restoring a backup' });
+    let buf;
+    try { buf = await readBuffer(req, 100 * 1024 * 1024); }
+    catch (err) { return sendJson(res, 413, { ok: false, error: err.message }); }
+    if (!buf.length) return sendJson(res, 400, { ok: false, error: 'Upload a SQLite backup file' });
+    const tmp = path.join(DATA_DIR, 'restore-upload-' + process.pid + '-' + Date.now() + '.db');
+    try {
+      fs.writeFileSync(tmp, buf);
+      const result = store.restoreDatabase(tmp);
+      agent.sessionId = store.activeSession();
+      store.addAudit({ actor: 'user', action: 'data.restore', target: 'jarvis.db', status: 'ok', detail: 'Restored ' + buf.length + ' bytes; previous database at ' + path.basename(result.safety) });
+      agent.emit('session', { id: agent.sessionId });
+      agent.emit('state', agent.snapshot());
+      agent.emit('log', { level: 'warn', text: 'Database restored from backup. Restart Jarvis to be safe.' });
+      return sendJson(res, 200, { ok: true, sessionId: agent.sessionId, safety: path.basename(result.safety) });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: 'Restore failed: ' + err.message });
+    } finally {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+    }
   }
 
   if (url.pathname === '/api/events/history' && method === 'GET') return sendJson(res, 200, { ok: true, events: store.listEvents(200) });

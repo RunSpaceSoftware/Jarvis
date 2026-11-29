@@ -26,6 +26,9 @@
       <button class="nav-btn" data-view="memory" title="Memory">
         <svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"/><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></svg><span>Memory</span>
       </button>
+      <button class="nav-btn" data-view="audit" title="Audit & Spend">
+        <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg><span>Audit</span>
+      </button>
       <button class="nav-btn" data-view="skills" title="Skills">
         <svg viewBox="0 0 24 24"><path d="M12 3l2.2 5.3L20 10l-4.4 3.8L16.6 20 12 16.8 7.4 20l1-6.2L4 10l5.8-1.7L12 3z"/></svg><span>Skills</span>
       </button>
@@ -184,6 +187,26 @@
       </div>
     </section>
 
+    <section class="view" id="view-audit">
+      <div class="view-intro">
+        <p>Every tool call, approval and file change is recorded. Spend is tracked per model call so you can see what a turn or mission actually used.</p>
+        <button class="btn ghost" id="refreshAudit">Refresh</button>
+      </div>
+      <div class="audit-stats" id="spendStats"></div>
+      <div class="panel">
+        <div class="panel-head"><span>SPEND BY CALL</span><span class="count" id="spendCount">0</span></div>
+        <div id="spendList" class="audit-table"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>FILE CHECKPOINTS</span><span class="count" id="checkpointCount">0</span></div>
+        <div id="checkpointList" class="checkpoint-list"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>AUDIT TRAIL</span><span class="count" id="auditCount">0</span></div>
+        <div id="auditList" class="audit-table"></div>
+      </div>
+    </section>
+
     <section class="view" id="view-skills">
       <div class="view-intro">
         <p>Skills are folders under <code>skills/</code> with a <code>SKILL.md</code>. Jarvis sees the index every turn and loads full instructions on demand.</p>
@@ -236,7 +259,11 @@
             <label class="field"><span>Context messages</span><input id="cfgContext" type="number" min="6"/></label>
             <label class="field"><span>Compact after</span><input id="cfgCompact" type="number" min="20"/></label>
           </div>
-          <p class="micro">Works with OpenAI, OpenRouter, DeepSeek, Groq, Together, Ollama (<code>http://localhost:11434/v1</code>) and friends.</p>
+          <div class="field-row">
+            <label class="field"><span>Input price, USD per 1M tokens</span><input id="cfgInputPrice" type="number" min="0" step="0.001"/></label>
+            <label class="field"><span>Output price, USD per 1M tokens</span><input id="cfgOutputPrice" type="number" min="0" step="0.001"/></label>
+          </div>
+          <p class="micro">Works with OpenAI, OpenRouter, DeepSeek, Groq, Together, Ollama (<code>http://localhost:11434/v1</code>) and friends. Prices are only for local spend estimates; set them to your provider's rates.</p>
         </div>
         <div class="panel">
           <div class="panel-head"><span>API KEY</span><span id="keyStatus" class="tag">missing</span></div>
@@ -261,6 +288,15 @@
             <label class="field"><span>Max wake-ups per mission</span><input id="cfgMaxRuns" type="number" min="1"/></label>
             <label class="field"><span>Your name</span><input id="cfgUser"/></label>
           </div>
+          <div class="field-row">
+            <label class="field"><span>Tokens per turn (0 = off)</span><input id="cfgTurnTokens" type="number" min="0"/></label>
+            <label class="field"><span>Tokens per mission (0 = off)</span><input id="cfgMissionTokens" type="number" min="0"/></label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Cost per turn, USD (0 = off)</span><input id="cfgTurnCost" type="number" min="0" step="0.01"/></label>
+            <label class="field"><span>Cost per mission, USD (0 = off)</span><input id="cfgMissionCost" type="number" min="0" step="0.01"/></label>
+          </div>
+          <p class="micro">Budgets stop the next model call and explain the spend in Audit. Cost budgets use the prices in the MODEL panel above; leave them at 0 to budget by tokens only.</p>
         </div>
         <div class="panel">
           <div class="panel-head"><span>SANDBOX</span><span class="tag">WORKSPACE SCOPE</span></div>
@@ -270,6 +306,13 @@
           <label class="switch wide"><input type="checkbox" id="cfgRequireApproval"/><span class="track"></span>Ask me before external writes (Google, GitHub, HTTP)</label>
           <label class="field"><span>Allowed commands (one per line or comma separated)</span><textarea id="cfgAllowed" rows="4" placeholder="node&#10;npm&#10;git"></textarea></label>
           <p class="micro">File tools cannot read or write outside this folder. Commands run without a shell, so pipes, redirection, <code>&amp;&amp;</code> and variables are not interpreted. Allowed programs can still reach outside paths — only allow tools you trust.</p>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><span>DATA & BACKUP</span><span class="tag">LOCAL</span></div>
+          <p class="micro">Download a consistent SQLite backup (WAL checkpointed) or a readable JSON export of sessions, memories, missions and config. Restoring replaces the database and keeps a safety copy.</p>
+          <div class="btn-row"><button class="btn primary" id="backupBtn">Download SQLite backup</button><button class="btn" id="exportBtn">Export JSON</button></div>
+          <label class="field"><span>Restore a .db backup</span><input id="restoreFile" type="file" accept=".db,.sqlite,.sqlite3"/></label>
+          <div class="btn-row"><button class="btn danger" id="restoreBtn">Restore backup</button><button class="btn ghost" id="clearGrants">Clear remembered approvals <span id="grantCount">0</span></button></div>
         </div>
         <div class="panel">
           <div class="panel-head"><span>TELEGRAM</span><span id="tgState" class="tag">offline</span></div>

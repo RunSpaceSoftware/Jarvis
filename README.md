@@ -1,6 +1,6 @@
 # JARVIS
 
-A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, scheduled tasks and inbound webhooks, timed reminders, MCP servers, and a Telegram bridge. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
+A local, always-on AI harness with a command-console interface, real tools, long-term memory, autonomous missions, scheduled tasks and inbound webhooks, timed reminders, MCP servers, and a Telegram bridge — with an audit trail, spend budgets, file checkpoints and one-click backups. Zero npm dependencies — it runs on Node 24+ (22.5+ may need `--experimental-sqlite`) with native `fetch`, `WebSocket`, and `node:sqlite`.
 
 ```
   http://127.0.0.1:8787
@@ -74,7 +74,7 @@ Use **Automation** to run a prompt at an interval, at a local time, on chosen we
 3. The Settings panel shows a pairing code (8 digits, single use, valid for 15 minutes). On your phone send `/pair <code>` to the bot in a private chat.
 4. Talk to Jarvis by message. Replies to your last message are steering; `/stop` stops the current turn.
 
-Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages have Yes/No buttons; question messages have option buttons or accept a reply to that message.
+Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages offer **Once**, **This session**, **Always** and **Deny**; `/approve <id>` means once. Question messages have option buttons or accept a reply to that message.
 
 You can send images, documents and voice notes to the bot. Images and documents up to 20 MB are saved under `telegram-inbox/` in the configured workspace; images go to `see_image`, and PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Voice notes are transcribed with the Voice settings, the transcript is sent back for confirmation, then handled as a normal message. Unsupported types are refused with a reply.
 
@@ -138,9 +138,9 @@ File tools are restricted to the configured workspace. Shell commands are disabl
 2. Create an OAuth client of type **Desktop app**, download the JSON, and save it as `secrets/google_client.json`. While the app is in Testing, add your Google account as a test user.
 3. Run `npm run google-auth`, open the printed URL, and approve access. The refresh token is saved to `secrets/google_token.json`.
 
-`google` actions: `status`, `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`. Sending email and creating events pause for your approval (see section 11).
+`google` actions: `status`, `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`. Sending email and creating events pause for your approval (see section 12).
 
-**GitHub.** Save a fine-grained token in `secrets/github_token.txt`. The `github` tool takes `method`, `path` (for example `/repos/owner/repo/issues`), and optional `body`. Anything other than GET waits for your approval (see section 11).
+**GitHub.** Save a fine-grained token in `secrets/github_token.txt`. The `github` tool takes `method`, `path` (for example `/repos/owner/repo/issues`), and optional `body`. Anything other than GET waits for your approval (see section 12).
 
 **HTTP/webhooks.** Add allowed hostnames to `config/config.json`:
 
@@ -190,14 +190,26 @@ Jarvis sees the index every turn and calls `use_skill` to load the body when rel
 - Use the **Memory** tab to add, search, and forget entries.
 - `JARVIS.md` is for stable instructions; memory is for learned facts.
 
-## 10. Configuration
+## 10. Audit, spend, checkpoints and backups
+
+**Audit trail.** Every tool call, approval decision and file write is recorded with time, session, mission, actor, status and a short result preview. Secret-looking tool arguments (keys, tokens, passwords, cookies) are redacted. Open **Audit** to inspect the log.
+
+**Spend budgets.** Settings has per-turn and per-mission limits for tokens and estimated cost. `0` means unlimited. Prices are USD per 1M input/output tokens and are only used for local estimates; set them to your provider's rates. When a limit is reached, Jarvis stops before the next model call, posts a visible explanation, and (for a mission) pauses it. **Audit → Spend by call** shows each model request, its prompt/completion tokens and cost, so "why did it spend this?" has an answer.
+
+**Scoped approvals.** Risky actions offer **Once**, **This session**, **Always** or **Deny**. A session grant lasts until the server restarts; an always grant is saved. Grants are scoped narrowly — shell by program (for example `npm`), Google by action, GitHub by method, HTTP by host — not by exact command text. Clear remembered grants from **Settings → Data & Backup**.
+
+**File checkpoints.** `write_file` and `edit_file` snapshot the previous content before writing (up to 2 MB). In **Audit → File checkpoints**, **Diff** shows a compact before/after, and **Undo** restores it. Undo refuses if the file changed after the checkpoint. Shell commands and MCP tools that edit files are not snapshotted.
+
+**Backup, restore, export.** **Settings → Data & Backup** downloads a consistent SQLite backup (WAL checkpointed with `VACUUM INTO`), or a JSON export of sessions, messages, summaries, memories, missions, runs, reminders, automations and non-secret config. Restore accepts a `.db` upload, validates the SQLite header and `PRAGMA integrity_check`, keeps a `.before-restore-*` safety copy, and reloads the database. Restore is refused while a turn or mission is running. The UI downloads are `GET /api/backup` and `GET /api/export`; restore is `POST /api/restore` with `application/octet-stream`.
+
+## 11. Configuration
 
 `config/config.json` is created on first boot and edited from Settings. Important fields:
 
 ```json
 {
-  "model": { "baseUrl": "…", "model": "…", "temperature": 0.6, "maxTokens": 4096, "contextMessages": 40, "compactAfter": 60 },
-  "agent": { "autopilot": true, "autonomyIntervalSec": 180, "maxStepsPerTurn": 30, "maxGoalRuns": 200 },
+  "model": { "baseUrl": "…", "model": "…", "temperature": 0.6, "maxTokens": 4096, "contextMessages": 40, "compactAfter": 60, "inputPricePerMTok": 0, "outputPricePerMTok": 0 },
+  "agent": { "autopilot": true, "autonomyIntervalSec": 180, "maxStepsPerTurn": 30, "maxGoalRuns": 200, "turnTokenBudget": 0, "missionTokenBudget": 0, "turnCostBudget": 0, "missionCostBudget": 0 },
   "telegram": { "enabled": false, "updateMinutes": 3, "voiceReplies": false },
   "voice": { "wakeWord": "jarvis", "autoSpeak": false, "name": "", "transcribeEngine": "api", "transcribeBaseUrl": "https://api.openai.com/v1", "transcribeModel": "gpt-4o-mini-transcribe", "localModel": "base.en", "language": "en" },
   "integrations": {
@@ -213,7 +225,7 @@ Jarvis sees the index every turn and calls `use_skill` to load the body when rel
 }
 ```
 
-## 11. Sandbox, permissions & security
+## 12. Sandbox, permissions & security
 
 **Workspace jail.** Set **Settings → Sandbox → Workspace folder** to the folder Jarvis may use (absolute path is best). File tools resolve every read, write, edit, list and grep inside that folder, including all subfolders. Paths outside it are refused, symlink/junction escapes are checked against the real path, and the project's `secrets/` folder is always blocked. The folder is created if missing. Jarvis can do anything it wants inside it.
 
@@ -233,21 +245,21 @@ Only the first program name is checked; arguments are passed literally. Commands
 
 **Other protections.** The server binds `127.0.0.1` only; do not expose it without authentication. Secrets are read from `secrets/*.txt` and the API returns booleans, never values. MCP servers are separate processes outside this jail and get whatever access you give them. Reviewed code executes with your Windows user's permissions — treat missions like background scripts.
 
-**API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies, and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
+**API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies (except the `application/octet-stream` database restore upload), and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
 
-**Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Yes** and **No** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
+**Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Once**, **This session**, **Always** and **Deny** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too, with one grant per program rather than per exact command. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
 
 **Outbound requests.** `web_fetch` refuses loopback, private, link-local and cloud-metadata addresses, validates every redirect hop, checks the address at connect time (so DNS rebinding cannot swap it afterwards) and caps response size. The `browser` tool refuses local and private targets unless `integrations.browser.allowLocal` is `true` (needed to test a dev server). Output from web, email, document, GitHub, HTTP and MCP tools is fenced as untrusted data before the model sees it. That lowers prompt-injection risk but cannot remove it, which is why approvals exist.
 
 **Telegram pairing.** Codes are 8 digits from a cryptographic RNG, single use, and expire after 15 minutes. Five wrong guesses lock pairing for 15 minutes. Pairing only works in a private chat with the bot. Once paired, only the Telegram user who paired can give commands; anything else is ignored and logged in the activity feed, never dropped silently. A chat paired before this change (including a group) keeps working, with a warning that anyone in a group can command Jarvis until you re-pair privately.
 
-**Tests.** `npm test` runs the security tests (SSRF guard, origin/token checks, approvals, config merge).
+**Tests.** `npm test` runs the security tests (SSRF guard, origin/token checks, scoped approvals, checkpoints, budgets, config merge).
 
-## 12. Autostart on Windows
+## 13. Autostart on Windows
 
 Task Scheduler → Create Task → Trigger *At log on* → Action *Start a program* → `D:\Projects\Jarvis\start.cmd`. Set *Start in* to `D:\Projects\Jarvis`. The console window can be minimized; use **Hidden** in Task Scheduler if you prefer. If the window is hidden, read the sign-in token from `data/api_token.txt` and open `http://127.0.0.1:8787/?token=<token>` once per browser.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
@@ -269,7 +281,7 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | `Command "x" is not allowed` | Add `x` in **Settings → Sandbox → Allowed commands**. Programs run without a shell, so use separate calls instead of `&&`, pipes or redirection. |
 | Workspace rejected | Use an absolute path that is writable, is not a file, and is not inside the project's `secrets/` folder. |
 
-## 14. Layout
+## 15. Layout
 
 ```
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
