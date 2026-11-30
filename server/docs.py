@@ -68,6 +68,22 @@ def xlsx(path):
             out.append('')
         return '\n'.join(out)
 
+def xls(path):
+    try:
+        import xlrd
+    except Exception:
+        raise RuntimeError('Legacy .xls needs xlrd: pip install xlrd')
+    book = xlrd.open_workbook(path)
+    out = []
+    for sheet in book.sheets():
+        out.append('Sheet: ' + sheet.name)
+        for row in range(sheet.nrows):
+            cells = [str(sheet.cell_value(row, col)) for col in range(sheet.ncols)]
+            if any(cells):
+                out.append('\t'.join(cells))
+        out.append('')
+    return '\n'.join(out)
+
 def pdf_fallback(path):
     raw = open(path, 'rb').read()
     chunks = []
@@ -115,6 +131,8 @@ def main():
         text = pptx(path)
     elif ext in ('.xlsx', '.xlsm'):
         text = xlsx(path)
+    elif ext == '.xls':
+        text = xls(path)
     elif ext == '.pdf':
         text = pdf(path)
     else:

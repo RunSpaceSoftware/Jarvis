@@ -31,6 +31,40 @@ const MIME = {
   '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.map': 'application/json'
 };
 
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const UPLOAD_TYPES = {
+  '.pdf': ['application/pdf'],
+  '.png': ['image/png'],
+  '.jpg': ['image/jpeg', 'image/jpg'], '.jpeg': ['image/jpeg', 'image/jpg'],
+  '.webp': ['image/webp'], '.gif': ['image/gif'],
+  '.csv': ['text/csv', 'application/csv', 'text/plain', 'application/vnd.ms-excel'],
+  '.xls': ['application/vnd.ms-excel', 'application/x-msexcel'],
+  '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
+};
+
+function uploadMime(name, declared) {
+  const ext = path.extname(name).toLowerCase();
+  const allowed = UPLOAD_TYPES[ext];
+  if (!allowed) throw new Error('Only PDF, image, CSV and Excel files can be attached');
+  if (declared && declared !== 'application/octet-stream' && !allowed.includes(declared)) throw new Error('File content does not match its extension');
+  return allowed[0];
+}
+
+function uploadName(raw) {
+  const name = path.basename(String(raw || '').replace(/\0/g, '')).replace(/[^\w.() -]/g, '_').replace(/\s+/g, ' ').trim().slice(-100);
+  return name && name !== '.' && name !== '..' ? name : 'upload';
+}
+
+function cleanAttachments(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 8).map((f) => {
+    const rel = String(f?.path || '');
+    const ext = path.extname(rel).toLowerCase();
+    if (!/^uploads\/[^/\\]+$/.test(rel) || !UPLOAD_TYPES[ext]) return null;
+    return { name: uploadName(f.name || path.basename(rel)), path: rel, mime: UPLOAD_TYPES[ext][0], size: Math.max(0, Number(f.size) || 0) };
+  }).filter(Boolean);
+}
+
 const SEC_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -224,7 +258,12 @@ async function api(req, res, url) {
     if (!text) return sendJson(res, 400, { ok: false, error: 'text is required' });
     const requested = String(url.searchParams.get('voice') || '');
     const voice = EDGE_VOICE_RE.test(requested) ? requested : 'en-GB-RyanNeural';
-    const child = spawn('python', [TTS_HELPER], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    let child;
+    try {
+      child = spawn('python', [TTS_HELPER], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (err) {
+      return sendJson(res, 503, { ok: false, error: 'Neural voice unavailable: ' + err.message });
+    }
     let closed = false;
     let started = false;
     let errors = '';
@@ -308,6 +347,25 @@ async function api(req, res, url) {
     }
   }
 
+  if (url.pathname === '/api/upload' && method === 'POST') {
+    const name = uploadName(url.searchParams.get('name'));
+    const declared = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    let mime;
+    try { mime = uploadMime(name, declared); } catch (err) { return sendJson(res, 415, { ok: false, error: err.message }); }
+    let buffer;
+    try { buffer = await readBuffer(req, MAX_UPLOAD_BYTES); } catch (err) { return sendJson(res, 413, { ok: false, error: err.message }); }
+    if (!buffer.length) return sendJson(res, 400, { ok: false, error: 'File is empty' });
+    const root = ensureWorkspace(cfg);
+    const dir = path.join(root, 'uploads');
+    fs.mkdirSync(dir, { recursive: true });
+    const stored = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '-' + name;
+    const abs = path.join(dir, stored);
+    fs.writeFileSync(abs, buffer, { flag: 'wx' });
+    const rel = 'uploads/' + stored;
+    try { store.addAudit({ actor: 'user', sessionId: agent.sessionId, action: 'file.upload', target: rel, status: 'ok', detail: name, data: { name, mime, size: buffer.length } }); } catch {}
+    return sendJson(res, 200, { ok: true, file: { name, path: rel, mime, size: buffer.length } });
+  }
+
   if (url.pathname === '/api/chat' && method === 'POST') {
     const body = await readJson(req);
     const text = String(body.text || '').trim();
@@ -316,7 +374,7 @@ async function api(req, res, url) {
       agent.stopCurrent('Stopped from the interface');
       return sendJson(res, 200, { ok: true, stopped: true });
     }
-    const item = agent.enqueue(text, 'ui');
+    const item = agent.enqueue(text, 'ui', { attachments: cleanAttachments(body.attachments) });
     return sendJson(res, 202, { ok: true, id: item?.id, configured: cfg.model.configured });
   }
   if (url.pathname === '/api/stop' && method === 'POST') {
@@ -332,7 +390,44 @@ async function api(req, res, url) {
   if (url.pathname === '/api/session/switch' && method === 'POST') {
     const body = await readJson(req);
     agent.switchSession(Number(body.id));
-    return sendJson(res, 200, { ok: true, id: agent.sessionId, messages: visibleMessages() });
+    const anchor = Number(body.anchor) || 0;
+    const anchorMessage = anchor ? store.getMessage(anchor) : null;
+    const messages = anchorMessage && anchorMessage.session_id === agent.sessionId
+      ? store.messagesAround(agent.sessionId, anchor, 40)
+      : visibleMessages();
+    return sendJson(res, 200, { ok: true, id: agent.sessionId, messages });
+  }
+
+  if (url.pathname === '/api/search' && method === 'GET') {
+    const q = String(url.searchParams.get('q') || '').trim();
+    return sendJson(res, 200, { ok: true, query: q, results: q.length >= 2 ? store.searchMessages(q, 40) : [] });
+  }
+
+  if (parts[0] === 'api' && parts[1] === 'messages' && parts[2] && (parts[3] === 'edit' || parts[3] === 'regenerate') && method === 'POST') {
+    if (agent.pumping) return sendJson(res, 409, { ok: false, error: 'Stop the current turn before editing or regenerating' });
+    const message = store.getMessage(Number(parts[2]));
+    if (!message || message.session_id !== agent.sessionId || message.hidden || message.role === 'tool') return sendJson(res, 404, { ok: false, error: 'Message not found in this thread' });
+    if (parts[3] === 'edit') {
+      if (message.role !== 'user') return sendJson(res, 400, { ok: false, error: 'Only your messages can be edited' });
+      const body = await readJson(req);
+      const text = String(body.text || '').trim();
+      if (!text) return sendJson(res, 400, { ok: false, error: 'text is required' });
+      store.deleteMessagesFrom(agent.sessionId, message.id);
+      store.clearSummaryFrom(agent.sessionId, message.id);
+      const item = agent.enqueue(text, 'ui', { attachments: message.attachments });
+      agent.emit('conversation', { sessionId: agent.sessionId, messages: visibleMessages() });
+      store.addAudit({ actor: 'user', sessionId: agent.sessionId, action: 'message.edit', target: '#' + message.id, status: 'ok', detail: text.slice(0, 300) });
+      return sendJson(res, 200, { ok: true, id: item?.id, messages: visibleMessages() });
+    }
+    if (message.role !== 'assistant') return sendJson(res, 400, { ok: false, error: 'Only Jarvis replies can be regenerated' });
+    const previous = store.previousUserMessage(agent.sessionId, message.id);
+    if (!previous) return sendJson(res, 400, { ok: false, error: 'No user message to regenerate from' });
+    store.deleteMessagesFrom(agent.sessionId, message.id);
+    store.clearSummaryFrom(agent.sessionId, message.id);
+    agent.enqueue(previous.content, 'ui', { persist: false, id: previous.id, created_at: previous.created_at, attachments: previous.attachments });
+    agent.emit('conversation', { sessionId: agent.sessionId, messages: visibleMessages() });
+    store.addAudit({ actor: 'user', sessionId: agent.sessionId, action: 'message.regenerate', target: '#' + message.id, status: 'ok', detail: previous.content.slice(0, 300) });
+    return sendJson(res, 200, { ok: true, id: previous.id, messages: visibleMessages() });
   }
 
   if (url.pathname === '/api/goals' && method === 'GET') return sendJson(res, 200, { ok: true, goals: store.listGoals(50), runs: store.listRuns(null, 20) });
@@ -551,6 +646,10 @@ async function api(req, res, url) {
   }
 
   if (url.pathname === '/api/approvals' && method === 'GET') return sendJson(res, 200, { ok: true, approvals: listApprovals(), grants: approvalGrants() });
+  if (url.pathname === '/api/approvals/history' && method === 'GET') {
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+    return sendJson(res, 200, { ok: true, history: store.listApprovalHistory(limit) });
+  }
   if (url.pathname === '/api/approvals/grants' && method === 'GET') return sendJson(res, 200, { ok: true, ...approvalGrants() });
   if (url.pathname === '/api/approvals/grants' && method === 'DELETE') {
     clearApprovalGrants();

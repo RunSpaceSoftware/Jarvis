@@ -10,7 +10,8 @@ import { transcribeAudio } from './transcribe.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
-import { listCheckpoints } from './store.mjs';
+import { listCheckpoints, createSession, activeSession, setActiveSession, addMessage, getMessage, messagesAround, previousUserMessage, searchMessages, deleteMessagesFrom, clearSummaryFrom, setSummary, getSummary } from './store.mjs';
+import { DATA_DIR } from './config.mjs';
 import { undoCheckpoint } from './tools.mjs';
 import { Agent, auditArgs } from './agent.mjs';
 
@@ -19,7 +20,7 @@ test('isPrivateAddress blocks loopback, private, link-local and mapped forms', (
     '::1', '::', 'fe80::1', 'fc00::1', 'fd12::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:a00:1', '64:ff9b::7f00:1', '2002:7f00:1::']) {
     assert.equal(isPrivateAddress(a), true, a);
   }
-  for (const a of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111']) assert.equal(isPrivateAddress(a), false, a);
+  for (const a of ['8.8.8.8', '1.1.1.1', '172.32.0.1', '2606:4700:4700::1111', '198.18.53.237', '198.19.1.1']) assert.equal(isPrivateAddress(a), false, a);
 });
 
 test('assertPublicUrl rejects local targets and odd encodings', () => {
@@ -245,6 +246,41 @@ test('checkpoints: write, edit, diff and undo restore the previous file', async 
     assert.equal(fs.existsSync(abs), false);
   } finally {
     try { fs.unlinkSync(abs); } catch {}
+  }
+});
+
+test('messages: attachments round-trip, search finds visible text, edits remove from the target', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const previous = activeSession();
+  const sid = createSession('__search_test__');
+  const token = 'zqsearch' + process.pid + Date.now();
+  try {
+    const attachment = { name: 'notes.csv', path: 'uploads/x-notes.csv', mime: 'text/csv', size: 12 };
+    const user = addMessage(sid, { role: 'user', content: 'Find ' + token, attachments: [attachment] });
+    const reply = addMessage(sid, { role: 'assistant', content: 'A visible reply' });
+    addMessage(sid, { role: 'user', content: 'Hidden ' + token, hidden: true });
+    addMessage(sid, { role: 'tool', content: 'Tool ' + token });
+    assert.deepEqual(getMessage(user.id).attachments, [attachment]);
+    assert.equal(previousUserMessage(sid, reply.id).id, user.id);
+    assert.deepEqual(messagesAround(sid, reply.id, 5).map((m) => m.id), [user.id, reply.id]);
+    const hits = searchMessages(token, 10);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].id, user.id);
+    assert.equal(hits[0].session_title, '__search_test__');
+    assert.match(hits[0].snippet, new RegExp(token));
+    setSummary(sid, 'summary', user.id);
+    assert.equal(deleteMessagesFrom(sid, user.id), 4);
+    clearSummaryFrom(sid, user.id);
+    assert.equal(getMessage(reply.id), null);
+    assert.equal(getSummary(sid), null);
+  } finally {
+    setActiveSession(previous);
+    const db = new DatabaseSync(path.join(DATA_DIR, 'jarvis.db'));
+    try {
+      db.prepare('DELETE FROM messages WHERE session_id = ?').run(sid);
+      db.prepare('DELETE FROM summaries WHERE session_id = ?').run(sid);
+      db.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+    } finally { db.close(); }
   }
 });
 

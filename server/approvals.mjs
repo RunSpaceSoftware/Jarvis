@@ -92,6 +92,7 @@ function openRequest(ctx, kind, tool, summary, options = [], scope = '', scopeLa
       chatId: '',
       answer: '',
       token: crypto.randomBytes(8).toString('hex'),
+      requestKey: crypto.randomBytes(8).toString('hex'),
       finish: null
     };
     const finish = (outcome) => {
@@ -111,7 +112,7 @@ function openRequest(ctx, kind, tool, summary, options = [], scope = '', scopeLa
           actor: String(outcome.by || 'user'), sessionId: ctx.sessionId ?? null, goalId: ctx.goalId ?? null,
           action: kind === 'question' ? 'approval.question' : 'approval.' + action,
           target: entry.tool, status: action,
-          detail: entry.scopeLabel || entry.tool, data: { id, decision, scope: entry.scope, reason: String(outcome.reason || '') }
+          detail: entry.scopeLabel || entry.tool, data: { id, requestKey: entry.requestKey, decision, scope: entry.scope, reason: String(outcome.reason || '') }
         });
       } catch {}
       if (kind === 'question') {
@@ -134,7 +135,7 @@ function openRequest(ctx, kind, tool, summary, options = [], scope = '', scopeLa
         actor: 'agent', sessionId: ctx.sessionId ?? null, goalId: ctx.goalId ?? null,
         action: kind === 'question' ? 'approval.question_requested' : 'approval.requested',
         target: entry.tool, status: 'pending', detail: text.slice(0, 500),
-        data: { id, scope: entry.scope, scopeLabel: entry.scopeLabel }
+        data: { id, requestKey: entry.requestKey, scope: entry.scope, scopeLabel: entry.scopeLabel }
       });
     } catch {}
     if (ctx.signal?.aborted) { finish({ approved: false, reason: 'the turn was stopped', label: '⏹ Cancelled #' + id }); return; }

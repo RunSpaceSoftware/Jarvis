@@ -11,7 +11,7 @@ function openDb() {
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec(`
 CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
-CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id INTEGER, role TEXT, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at INTEGER, hidden INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, session_id INTEGER, role TEXT, content TEXT, tool_calls TEXT, tool_call_id TEXT, name TEXT, created_at INTEGER, hidden INTEGER DEFAULT 0, attachments TEXT);
 CREATE TABLE IF NOT EXISTS summaries (session_id INTEGER PRIMARY KEY, content TEXT, through_id INTEGER, updated_at INTEGER);
 CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY, kind TEXT, text TEXT, tags TEXT, created_at INTEGER, last_used INTEGER, uses INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS goals (id INTEGER PRIMARY KEY, title TEXT, detail TEXT, status TEXT, progress INTEGER DEFAULT 0, note TEXT, created_at INTEGER, updated_at INTEGER, next_wake INTEGER, iterations INTEGER DEFAULT 0, last_update INTEGER);
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS spend (id INTEGER PRIMARY KEY, at INTEGER, session_id
 CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY, at INTEGER, session_id INTEGER, goal_id INTEGER, turn_id INTEGER, path TEXT, rel TEXT, tool TEXT, before TEXT, after TEXT, created INTEGER DEFAULT 0, undone INTEGER DEFAULT 0);
 `);
   try { db.exec('ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0'); } catch {}
+  try { db.exec('ALTER TABLE messages ADD COLUMN attachments TEXT'); } catch {}
   db.exec('CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, next_run);');
@@ -75,30 +76,77 @@ export function renameSession(id, title) {
   db.prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?').run(title, now(), id);
 }
 
+const messageRow = (r) => ({
+  id: r.id, session_id: r.session_id, role: r.role, content: r.content, tool_calls: P(r.tool_calls),
+  tool_call_id: r.tool_call_id, name: r.name, created_at: r.created_at, hidden: r.hidden,
+  attachments: P(r.attachments) || []
+});
+
 export function addMessage(sessionId, msg) {
   const t = now();
-  const info = db.prepare('INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, name, created_at, hidden) VALUES(?,?,?,?,?,?,?,?)')
-    .run(sessionId, msg.role, msg.content ?? '', J(msg.tool_calls), msg.tool_call_id ?? null, msg.name ?? null, t, msg.hidden ? 1 : 0);
+  const info = db.prepare('INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, name, created_at, hidden, attachments) VALUES(?,?,?,?,?,?,?,?,?)')
+    .run(sessionId, msg.role, msg.content ?? '', J(msg.tool_calls), msg.tool_call_id ?? null, msg.name ?? null, t, msg.hidden ? 1 : 0, J(msg.attachments));
   db.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(t, sessionId);
   return { id: Number(info.lastInsertRowid), ...msg, created_at: t };
 }
 
 export function listMessages(sessionId, limit = 100) {
   const rows = db.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?').all(sessionId, limit);
-  return rows.reverse().map((r) => ({
-    id: r.id, role: r.role, content: r.content, tool_calls: P(r.tool_calls),
-    tool_call_id: r.tool_call_id, name: r.name, created_at: r.created_at, hidden: r.hidden
-  }));
+  return rows.reverse().map(messageRow);
+}
+
+export function getMessage(id) {
+  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(Number(id));
+  return row ? messageRow(row) : null;
+}
+
+export function previousUserMessage(sessionId, id) {
+  const row = db.prepare("SELECT * FROM messages WHERE session_id = ? AND id < ? AND role = 'user' AND hidden = 0 ORDER BY id DESC LIMIT 1").get(sessionId, Number(id));
+  return row ? messageRow(row) : null;
+}
+
+export function deleteMessagesFrom(sessionId, id) {
+  return db.prepare('DELETE FROM messages WHERE session_id = ? AND id >= ?').run(sessionId, Number(id)).changes;
+}
+
+export function clearSummaryFrom(sessionId, id) {
+  db.prepare('DELETE FROM summaries WHERE session_id = ? AND through_id >= ?').run(sessionId, Number(id));
+}
+
+function searchSnippet(content, terms) {
+  const text = String(content || '');
+  const lower = text.toLowerCase();
+  let at = -1;
+  for (const term of terms) { const i = lower.indexOf(term); if (i >= 0 && (at < 0 || i < at)) at = i; }
+  if (at < 0) at = 0;
+  const start = Math.max(0, at - 70);
+  const end = Math.min(text.length, start + 240);
+  return (start ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ').trim() + (end < text.length ? '…' : '');
+}
+
+export function searchMessages(query, limit = 40) {
+  const q = String(query || '').replace(/\0/g, '').trim().slice(0, 200);
+  if (q.length < 2) return [];
+  const words = [...new Set(q.toLowerCase().match(/[a-z0-9]{2,}/g) || [])].slice(0, 6);
+  const terms = words.length ? words : [q.toLowerCase()];
+  const where = terms.map(() => "lower(m.content) LIKE ? ESCAPE '\\'").join(' OR ');
+  const params = terms.map((w) => '%' + w.replace(/[\\%_]/g, '\\$&') + '%');
+  const rows = db.prepare("SELECT m.id, m.session_id, m.role, m.content, m.created_at, s.title AS session_title FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.hidden = 0 AND m.role IN ('user', 'assistant') AND m.content <> '' AND (" + where + ') ORDER BY m.id DESC LIMIT ?')
+    .all(...params, Math.min(100, Math.max(1, Number(limit) || 40)));
+  return rows.map((r) => ({ ...r, snippet: searchSnippet(r.content, terms) }));
 }
 
 export function countMessagesSince(sessionId, id = 0) {
   return db.prepare('SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND id > ?').get(sessionId, id).c;
 }
 export function messagesAfter(sessionId, id, limit = 500) {
-  return db.prepare('SELECT * FROM messages WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?').all(sessionId, id, limit).map((r) => ({
-    id: r.id, role: r.role, content: r.content, tool_calls: P(r.tool_calls),
-    tool_call_id: r.tool_call_id, name: r.name, created_at: r.created_at, hidden: r.hidden
-  }));
+  return db.prepare('SELECT * FROM messages WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?').all(sessionId, id, limit).map(messageRow);
+}
+export function messagesAround(sessionId, id, radius = 40) {
+  const n = Math.min(100, Math.max(5, Number(radius) || 40));
+  const before = db.prepare("SELECT * FROM messages WHERE session_id = ? AND id <= ? AND hidden = 0 AND role != 'tool' ORDER BY id DESC LIMIT ?").all(sessionId, Number(id), n + 1).reverse();
+  const after = db.prepare("SELECT * FROM messages WHERE session_id = ? AND id > ? AND hidden = 0 AND role != 'tool' ORDER BY id ASC LIMIT ?").all(sessionId, Number(id), n);
+  return [...before, ...after].map(messageRow);
 }
 
 export function getSummary(sessionId) {
@@ -278,6 +326,10 @@ export function addAudit(entry = {}) {
 }
 export function listAudit(limit = 200) {
   return db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(Math.min(1000, Math.max(1, Number(limit) || 200))).map((r) => ({ ...r, data: P(r.data) }));
+}
+export function listApprovalHistory(limit = 100) {
+  return db.prepare("SELECT * FROM audit WHERE action IN ('approval.requested','approval.approved','approval.denied','approval.question_requested','approval.question') ORDER BY id DESC LIMIT ?")
+    .all(Math.min(500, Math.max(1, Number(limit) || 100))).map((r) => ({ ...r, data: P(r.data) }));
 }
 
 export function addSpend(entry = {}) {

@@ -16,7 +16,8 @@ function isPrivate4(addr) {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 0) ||               // 192.0.0.0/24, 192.0.2.0/24
     (a === 192 && b === 168) ||
-    (a === 198 && (b === 18 || b === 19)) ||
+    // 198.18.0.0/15 is reserved for benchmarking, but VPNs commonly map
+    // public DNS names into it. Treat it as public so web fetch/MCP still work.
     a >= 224                                // multicast + reserved + broadcast
   );
 }
