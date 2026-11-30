@@ -17,6 +17,9 @@
       <button class="nav-btn active" data-view="chat" title="Command">
         <svg viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4V5z"/><path d="M8 9h8M8 12h5"/></svg><span>Command</span>
       </button>
+      <button class="nav-btn" data-view="inbox" title="Approval inbox">
+        <svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 10-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9z"/><path d="M10 21h4"/></svg><span>Inbox</span><i class="nav-badge" id="inboxBadge" hidden>0</i>
+      </button>
       <button class="nav-btn" data-view="missions" title="Missions">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg><span>Missions</span>
       </button>
@@ -54,23 +57,42 @@
         <h1 id="viewTitle">Command</h1>
       </div>
       <div class="top-actions">
+        <button class="btn ghost search-trigger" id="openSearch" title="Search conversations" aria-label="Search conversations">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M16 16l5 5"/></svg><span>Search</span>
+        </button>
         <select id="sessionSelect" class="select ghost" aria-label="Thread"><option>Loading…</option></select>
         <button class="btn ghost" id="newThread">+ New thread</button>
         <div class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Booting</span></div>
       </div>
     </header>
 
+    <div class="search-overlay" id="searchOverlay" hidden>
+      <div class="search-card" role="dialog" aria-modal="true" aria-label="Search conversations">
+        <div class="search-head">
+          <input id="searchInput" type="search" placeholder="Search every conversation…" autocomplete="off" aria-label="Search every conversation"/>
+          <button class="btn ghost" id="closeSearch" type="button">Close</button>
+        </div>
+        <div class="search-results" id="searchResults"></div>
+      </div>
+    </div>
+
     <section class="view active" id="view-chat">
+      <div class="drop-overlay" id="dropOverlay" hidden><div>Drop PDFs, images or spreadsheets to attach</div></div>
       <div class="chat-shell">
         <div class="messages" id="messages" aria-live="polite"></div>
         <div class="composer-panel">
           <div class="composer-top">
-            <span class="hint">Enter to send · Shift+Enter for a new line</span>
+            <span class="hint">Enter to send · Shift+Enter for a new line · drop PDFs, images or spreadsheets</span>
             <span class="voice-state" id="voiceState"></span>
           </div>
+          <div class="attachment-tray" id="attachmentTray" hidden></div>
           <div class="composer">
             <textarea id="input" rows="1" placeholder="Tell Jarvis what to do…"></textarea>
             <div class="composer-actions">
+              <button id="attachBtn" class="round" title="Attach PDF, image or spreadsheet" aria-label="Attach a file">
+                <svg viewBox="0 0 24 24"><path d="M21 11l-8.5 8.5a5 5 0 01-7-7L14 4a3.5 3.5 0 015 5l-8.5 8.5a2 2 0 01-3-3L15 6"/></svg>
+              </button>
+              <input type="file" id="fileInput" multiple hidden accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.csv,.xls,.xlsx"/>
               <button id="micBtn" class="round" title="Push to talk" aria-label="Speak">
                 <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3M9 21h6"/></svg>
               </button>
@@ -86,6 +108,21 @@
             <span class="composer-note" id="composerNote"></span>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-inbox">
+      <div class="view-intro">
+        <p>Approvals and questions stay here until you decide. Recent decisions are kept in the audit trail, even after a reload.</p>
+        <button class="btn ghost" id="refreshInbox">Refresh</button>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>WAITING ON YOU</span><span class="count" id="pendingCount">0</span></div>
+        <div id="approvalInbox" class="approval-inbox"></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span>RECENT DECISIONS</span></div>
+        <div id="approvalHistory" class="approval-history"></div>
       </div>
     </section>
 
@@ -391,7 +428,6 @@
     <div class="hud-foot"><span class="dot" id="tgDot"></span><span id="telegramFoot">Telegram offline</span></div>
   </aside>
 </div>
-<div id="approvals" class="approvals" hidden></div>
 <div id="toast" class="toast" role="status"></div>
 <script type="module" src="/app.js"></script>
 </body>

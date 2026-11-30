@@ -128,6 +128,47 @@ async function fetchText(url, signal, timeoutMs = 25000) {
   return { res, text };
 }
 
+async function jinaSearch(query, signal) {
+  // A VPN can make DuckDuckGo answer with a bot challenge. Jina's reader
+  // fetches the same HTML from a different egress and returns it as markdown.
+  const url = 'https://r.jina.ai/http://duckduckgo.com/html/?q=' + encodeURIComponent(query);
+  const { res, text } = await fetchText(url, signal, 30000);
+  if (!res.ok) return [];
+  const results = [];
+  const seen = new Set();
+  const heads = [...text.matchAll(/^## \[(.+?)\]\((https?:\/\/[^\s)]+)\)/gm)];
+  for (let i = 0; i < heads.length; i++) {
+    const m = heads[i];
+    let href = decodeEntities(m[2]);
+    const uddg = href.match(/[?&]uddg=([^&]+)/);
+    if (uddg) { try { href = decodeURIComponent(uddg[1]); } catch {} }
+    if (href.startsWith('//')) href = 'https:' + href;
+    if (!/^https?:/i.test(href) || seen.has(href)) continue;
+    const end = i + 1 < heads.length ? heads[i + 1].index : text.length;
+    const block = text.slice(m.index + m[0].length, end);
+    const snippet = [...block.matchAll(/^\[([^\]\n]{20,})\]\([^)\n]+\)$/gm)]
+      .map((x) => x[1].replace(/\*\*/g, ' ').replace(/\s+/g, ' ').trim())
+      .filter((x) => /\s/.test(x) && !x.startsWith('www.'))
+      .sort((a, b) => b.length - a.length)[0] || '';
+    seen.add(href);
+    results.push({ title: m[1].replace(/\*\*/g, ' ').replace(/\s+/g, ' ').trim(), url: href, snippet });
+  }
+  return results.slice(0, 8);
+}
+
+async function wikiSearch(query, signal) {
+  // Last-resort index when both DuckDuckGo endpoints and the reader proxy fail.
+  const url = 'https://en.wikipedia.org/w/rest.php/v1/search/page?q=' + encodeURIComponent(query) + '&limit=5';
+  const { res, text } = await safeFetchText(url, { signal, timeoutMs: 20000, headers: { ...FETCH_HEADERS, 'User-Agent': 'Jarvis/1.0 (local research assistant)' } });
+  if (!res.ok) return [];
+  const data = JSON.parse(text);
+  return (data.pages || []).map((p) => ({
+    title: p.title,
+    url: 'https://en.wikipedia.org/wiki/' + encodeURIComponent(p.key),
+    snippet: stripHtml(p.excerpt || p.description || '').replace(/\s+/g, ' ').trim()
+  })).filter((r) => r.title && r.url);
+}
+
 async function webSearch(query, signal) {
   const q = encodeURIComponent(query);
   let html = '';
@@ -159,6 +200,12 @@ async function webSearch(query, signal) {
         return { title: stripHtml(m[2]).trim(), url: href, snippet: '' };
       }).filter((r) => r.title && /^https?:/.test(r.url));
     } catch {}
+  }
+  if (!results.length) {
+    try { results = await jinaSearch(query, signal); } catch {}
+  }
+  if (!results.length) {
+    try { results = await wikiSearch(query, signal); } catch {}
   }
   if (!results.length) return 'No search results. The engine may be rate-limiting; try web_fetch on a known URL instead.';
   return results.slice(0, 8).map((r, i) => (i + 1) + '. ' + r.title + '\n   ' + r.url + (r.snippet ? '\n   ' + r.snippet : '')).join('\n');
@@ -329,7 +376,7 @@ export const TOOL_DEFS = [
   { type: 'function', function: { name: 'use_skill', description: 'Load the full instructions of a skill before doing the matching kind of work.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } } },
   { type: 'function', function: { name: 'browser', description: 'Control a real Chrome/Edge window. Actions: open, snapshot, click, type, screenshot, close. Always snapshot after opening; click/type use refs from the latest snapshot.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['open', 'snapshot', 'click', 'type', 'screenshot', 'close'] }, url: { type: 'string', description: 'For open: full http(s) URL' }, ref: { type: 'string', description: 'Element ref from the latest snapshot' }, text: { type: 'string', description: 'For type' }, submit: { type: 'boolean', description: 'For type: submit the form or press Enter' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'google', description: 'Read Gmail and Google Calendar, or send email/create events. Actions: status, email_list, email_read, email_send, calendar_list, calendar_create. email_send and calendar_create pause for user approval in the interface or Telegram; make the call normally and wait.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['status', 'email_list', 'email_read', 'email_send', 'calendar_list', 'calendar_create'] }, query: { type: 'string', description: 'Gmail search query, e.g. from:alice is:unread' }, max: { type: 'number' }, id: { type: 'string', description: 'Gmail message id' }, to: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' }, from: { type: 'string', description: 'Calendar window start (ISO date or date-time)' }, toDate: { type: 'string', description: 'Calendar window end' }, summary: { type: 'string' }, start: { type: 'string', description: 'ISO 8601 with offset, e.g. 2026-05-01T10:00:00-04:00, or YYYY-MM-DD for all-day' }, end: { type: 'string', description: 'Same format as start; all-day end is exclusive' }, description: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['action'] } } },
-  { type: 'function', function: { name: 'read_document', description: 'Extract text from a workspace document: PDF, DOCX, XLSX, PPTX, CSV, Markdown, HTML, JSON or plain text. Scanned PDFs may need OCR.', parameters: { type: 'object', properties: { path: pathProp }, required: ['path'] } } },
+  { type: 'function', function: { name: 'read_document', description: 'Extract text from a workspace document: PDF, DOCX, XLS/XLSX, PPTX, CSV, Markdown, HTML, JSON or plain text. Scanned PDFs may need OCR.', parameters: { type: 'object', properties: { path: pathProp }, required: ['path'] } } },
   { type: 'function', function: { name: 'see_image', description: 'Analyze a workspace image with the configured vision model. Use for screenshots, photos, charts, and reading visible text.', parameters: { type: 'object', properties: { path: pathProp, prompt: { type: 'string', description: 'What to look for' } }, required: ['path'] } } },
   { type: 'function', function: { name: 'git', description: 'Read-only Git inspection in the workspace: status, diff, log, show. Does not commit or push.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['status', 'diff', 'log', 'show'] }, path: { type: 'string', description: 'Optional path for diff' }, staged: { type: 'boolean' }, max: { type: 'number' }, ref: { type: 'string', description: 'For show, default HEAD' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'github', description: 'Call the GitHub REST API with the token in secrets/github_token.txt. Use GET freely; POST/PATCH/PUT/DELETE pause for user approval in the interface or Telegram.', parameters: { type: 'object', properties: { method: { type: 'string', enum: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] }, path: { type: 'string', description: 'API path, e.g. /repos/owner/repo/issues' }, body: { description: 'JSON object or string' }, confirm: { type: 'boolean' } }, required: ['path'] } } },
@@ -499,7 +546,12 @@ export async function executeTool(name, args, ctx) {
       case 'web_fetch': {
         const url = String(args.url || '');
         if (!/^https?:\/\//i.test(url)) throw new Error('A full http(s) URL is required');
-        const { res, text } = await safeFetchText(url, { signal: ctx.signal, timeoutMs: 30000, headers: FETCH_HEADERS });
+        let result = await safeFetchText(url, { signal: ctx.signal, timeoutMs: 30000, headers: FETCH_HEADERS });
+        // Wikimedia and some other sites rate-limit a browser UA from a VPN IP.
+        if (result.res.status === 429) {
+          result = await safeFetchText(url, { signal: ctx.signal, timeoutMs: 30000, headers: { ...FETCH_HEADERS, 'User-Agent': 'Jarvis/1.0 (local research assistant)' } });
+        }
+        const { res, text } = result;
         const type = res.headers.get('content-type') || '';
         const body = /json|text\/plain|xml/i.test(type) ? text : stripHtml(text);
         return truncate('[HTTP ' + res.status + '] ' + url + '\n\n' + body, 16000);

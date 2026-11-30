@@ -39,6 +39,13 @@ Default model is `gpt-4o-mini` at `https://api.openai.com/v1`. Any OpenAI-compat
 - Each browser tab has threads; the selector in the top bar switches between them.
 - `JARVIS.md` in the project root is injected every turn — put standing rules and facts about you there.
 
+### Attachments, search and edits
+
+- **Attach** a PDF, image, CSV or Excel file with the paperclip or drag it onto the chat. Files are capped at 25 MB and saved under `workspace/uploads/`; the message carries the paths, and Jarvis uses `read_document` or `see_image` when it needs the contents.
+- **Search** every thread from the magnifier in the top bar (or **Ctrl/Cmd+K**). Results show the thread, speaker and a snippet; selecting one switches threads and scrolls to that message, even when it is older than the loaded window.
+- **Edit** one of your messages inline; saving removes that message and every later one, then resends the edited text. **Regenerate** on a Jarvis reply reruns the preceding prompt after removing that reply and everything after it. Both actions are refused while a turn is running.
+- **Inbox** in the rail is the durable home for approvals and questions. Pending requests stay there until you decide, with a count badge; resolved decisions are listed from the audit trail and survive a reload. Telegram still receives the same requests.
+
 ## 3. Missions (work while you sleep)
 
 A mission is a persistent goal. With **Autopilot** on (default), Jarvis wakes every `autonomyIntervalSec` (180s), loads the mission and its notes, uses tools, records progress, and goes back to sleep. Missions pause after `maxGoalRuns` wake-ups or three failed runs in a row.
@@ -116,7 +123,7 @@ Speech is recorded with the browser microphone and sent to the selected speech-t
 | `list_skills` / `use_skill` | Load a skill's full instructions |
 | `browser` | Open a real Chrome/Edge window, snapshot, click, type, screenshot |
 | `google` | Gmail list/read/send and Google Calendar list/create |
-| `read_document` | Extract text from PDF, DOCX, XLSX, PPTX, CSV and text files |
+| `read_document` | Extract text from PDF, DOCX, XLS/XLSX, PPTX, CSV and text files (legacy `.xls` needs `pip install xlrd`) |
 | `see_image` | Analyze screenshots and photos with the configured vision model |
 | `git` | Read-only status, diff, log and show |
 | `github` | GitHub REST API with a token |
@@ -245,7 +252,7 @@ Only the first program name is checked; arguments are passed literally. Commands
 
 **Other protections.** The server binds `127.0.0.1` only; do not expose it without authentication. Secrets are read from `secrets/*.txt` and the API returns booleans, never values. MCP servers are separate processes outside this jail and get whatever access you give them. Reviewed code executes with your Windows user's permissions — treat missions like background scripts.
 
-**API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies (except the `application/octet-stream` database restore upload), and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
+**API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies (except the `application/octet-stream` database restore upload and typed attachment uploads), and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
 
 **Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Once**, **This session**, **Always** and **Deny** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too, with one grant per program rather than per exact command. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
 
@@ -253,7 +260,7 @@ Only the first program name is checked; arguments are passed literally. Commands
 
 **Telegram pairing.** Codes are 8 digits from a cryptographic RNG, single use, and expire after 15 minutes. Five wrong guesses lock pairing for 15 minutes. Pairing only works in a private chat with the bot. Once paired, only the Telegram user who paired can give commands; anything else is ignored and logged in the activity feed, never dropped silently. A chat paired before this change (including a group) keeps working, with a warning that anyone in a group can command Jarvis until you re-pair privately.
 
-**Tests.** `npm test` runs the security tests (SSRF guard, origin/token checks, scoped approvals, checkpoints, budgets, config merge).
+**Tests.** `npm test` runs the security tests (SSRF guard, origin/token checks, scoped approvals, checkpoints, budgets, config merge, attachment persistence and cross-thread search).
 
 ## 13. Autostart on Windows
 

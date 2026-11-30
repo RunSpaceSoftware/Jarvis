@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'docs.py');
 const TEXT = new Set(['.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.log', '.xml', '.html', '.htm', '.yaml', '.yml']);
-const DOC = new Set(['.docx', '.pptx', '.xlsx', '.xlsm', '.pdf']);
+const DOC = new Set(['.docx', '.pptx', '.xlsx', '.xlsm', '.xls', '.pdf']);
 
 export function readDocument(file) {
   const ext = path.extname(file).toLowerCase();

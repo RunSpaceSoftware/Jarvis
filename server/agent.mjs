@@ -46,7 +46,12 @@ const toLLM = (m) => {
     if (m.tool_calls?.length) out.tool_calls = m.tool_calls;
     return out;
   }
-  return { role: m.role === 'system' ? 'system' : 'user', content: m.content ?? '' };
+  let content = m.content ?? '';
+  if (m.attachments?.length) {
+    const files = m.attachments.map((f) => '- ' + f.path + ' (' + f.mime + ')').join('\n');
+    content += '\n\nAttached workspace files:\n' + files + '\nUse read_document for PDFs and spreadsheets, see_image for images.';
+  }
+  return { role: m.role === 'system' ? 'system' : 'user', content };
 };
 
 export class Agent {
@@ -130,10 +135,14 @@ export class Agent {
   enqueue(text, source = 'ui', extra = {}) {
     const clean = String(text || '').trim();
     if (!clean) return null;
-    const message = store.addMessage(this.sessionId, { role: 'user', content: clean });
-    const item = { ...message, source, ...extra };
+    const { persist = true, ...meta } = extra;
+    const attachments = Array.isArray(meta.attachments) ? meta.attachments.slice(0, 8) : [];
+    const message = persist
+      ? store.addMessage(this.sessionId, { role: 'user', content: clean, attachments })
+      : { id: meta.id, role: 'user', content: clean, created_at: meta.created_at || Date.now(), attachments };
+    const item = { ...message, source, ...meta, attachments };
     this.pending.push(item);
-    this.emit('message', { message: { ...message, source } });
+    if (persist) this.emit('message', { message: { ...message, source } });
     this.emit('queued', { source, queued: this.pending.length });
     this.emit('state', this.snapshot());
     this.pump();
