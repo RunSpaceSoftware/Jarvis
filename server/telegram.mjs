@@ -105,12 +105,13 @@ export class Telegram {
       this.me = data.result;
       this.state = 'idle';
       this.emit();
-      this.loop().catch((err) => { this.state = 'error'; this.error = err.message; this.emit(); });
     } catch (err) {
+      // getMe is metadata only; a boot-time network blip must not kill polling.
       this.state = 'error';
       this.error = err.message;
       this.emit();
     }
+    this.loop().catch((err) => { this.state = 'error'; this.error = err.message; this.emit(); });
   }
 
   async restart() {

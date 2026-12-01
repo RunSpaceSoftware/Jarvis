@@ -101,6 +101,7 @@ export function loadConfig() {
   if (process.env.JARVIS_PORT) cfg.server.port = Number(process.env.JARVIS_PORT);
   if (process.env.JARVIS_MODEL) cfg.model.model = process.env.JARVIS_MODEL;
   if (process.env.JARVIS_BASE_URL) cfg.model.baseUrl = process.env.JARVIS_BASE_URL;
+  cfg.model.baseUrl = normaliseModelBase(cfg.model.baseUrl);
   return cfg;
 }
 
@@ -134,6 +135,11 @@ export function telegramToken() {
 
 export function discordToken() {
   return readSecretFile(['discord_token.txt']) || process.env.JARVIS_DISCORD_TOKEN || '';
+}
+
+// Accept either the API base (…/v1) or the full chat-completions URL.
+export function normaliseModelBase(baseUrl) {
+  return String(baseUrl || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '').replace(/\/+$/, '');
 }
 
 export function isLocalBase(baseUrl) {

@@ -29,7 +29,7 @@ Voice input works in cloud mode or fully locally with Whisper. In cloud mode the
 
 Before real work, open **Settings → Sandbox** and choose the folder Jarvis may use. Default is `workspace/` next to the project; point it at a dedicated folder if you want stronger separation, and add only the commands you trust.
 
-Default model is `gpt-4o-mini` at `https://api.openai.com/v1`. Any OpenAI-compatible endpoint works — OpenRouter, DeepSeek, Groq, Together, a local Ollama (`http://localhost:11434/v1`), LM Studio, vLLM. Local endpoints do not need a key. Change base URL and model in Settings or `config/config.json`.
+Default model is `gpt-4o-mini` at `https://api.openai.com/v1`. Any OpenAI-compatible endpoint works — OpenRouter, DeepSeek, Groq, Together, a local Ollama (`http://localhost:11434/v1`), LM Studio, vLLM. Local endpoints do not need a key. Change base URL and model in Settings or `config/config.json`; the URL may be the API base (`…/v1`) or the full `…/v1/chat/completions` endpoint.
 
 ## 2. Talk to it
 
@@ -121,7 +121,8 @@ Speech is recorded with the browser microphone and sent to the selected speech-t
 | `remind` / `reminder_list` / `reminder_cancel` | Timed and recurring reminders |
 | `automation` | Create, list, pause/resume or delete schedules and webhooks |
 | `list_skills` / `use_skill` | Load a skill's full instructions |
-| `browser` | Open a real Chrome/Edge window, snapshot, click, type, screenshot |
+| `browser` | Open a real Chrome/Edge window, snapshot, click, type, press game keys, screenshot |
+| `desktop` | Windows screen capture and keyboard/mouse control for native games |
 | `google` | Gmail list/read/send and Google Calendar list/create |
 | `read_document` | Extract text from PDF, DOCX, XLS/XLSX, PPTX, CSV and text files (legacy `.xls` needs `pip install xlrd`) |
 | `see_image` | Analyze screenshots and photos with the configured vision model |
@@ -137,7 +138,9 @@ File tools are restricted to the configured workspace. Shell commands are disabl
 
 ### Integrations
 
-**Browser.** Jarvis finds Chrome or Edge automatically; set `integrations.browser.path` if it does not. It launches a separate profile under `data/browser-profile`, outside the workspace, so it does not touch your normal browser session and file tools cannot read its cookies. Use `browser` actions `open`, `snapshot`, `click`, `type`, `screenshot`, `close`. Refs come from the latest snapshot. Treat it as a real browser: do not enter passwords or pay without confirmation.
+**Browser.** Jarvis finds Chrome or Edge automatically; set `integrations.browser.path` if it does not. It launches a separate profile under `data/browser-profile`, outside the workspace, so it does not touch your normal browser session and file tools cannot read its cookies. Use `browser` actions `open`, `snapshot`, `click`, `type`, `press`, `screenshot`, `close`. Refs come from the latest snapshot; `click` also takes canvas `x`/`y` coordinates, and `press` sends arrows/WASD/Enter/Space with an optional `hold`. For a browser game, Jarvis can screenshot, inspect the frame with `see_image`, then press or click. Treat it as a real browser: do not enter passwords or pay without confirmation.
+
+**Desktop games (Windows).** The `desktop` tool captures the full virtual screen and sends keyboard/mouse input (including click and drag) to the focused window. The first desktop action asks for approval; choose **This session** to stop prompting on every move. Start the game in windowed or borderless mode, focus it, then screenshot and inspect with `see_image`. Synthetic input can be blocked by anti-cheat, UAC, or elevated games; run Jarvis at the same elevation as the game. Raw-input mouse look may need to be disabled in the game settings. Because Jarvis reasons from a screenshot each step, turn-based and strategy games work best; Minecraft and Skyrim can be walked, looked around, and navigated through menus, but not played frame-perfectly.
 
 **Google Gmail + Calendar.** One-time setup:
 
@@ -271,7 +274,7 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | Symptom | Fix |
 | --- | --- |
 | `No model API key` | Put the key in `secrets/model_key.txt` or Settings; local base URLs skip the key. |
-| 401/404 from model | Check base URL ends in `/v1`, model name, and key. |
+| 401/404 from model | Check the base URL (`/v1` or full `/v1/chat/completions`), model name, and key. |
 | Telegram `off` | Token missing; save it in Settings and enable the bridge. |
 | Telegram `error` | The status tooltip / server log has the Telegram error text. |
 | Wake word does nothing | Allow the mic, keep the tab open, turn the wake toggle on, and check the transcription key/endpoint in Settings. |
@@ -282,6 +285,7 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | MCP server fails | Run its command manually once (`npx -y …`); check Node is on PATH. |
 | Google says not connected | Save `secrets/google_client.json`, enable Gmail + Calendar APIs, then run `npm run google-auth`. |
 | Browser will not start | Set `integrations.browser.path` to `chrome.exe` or `msedge.exe`; make sure no other process owns the debug port. |
+| Desktop input does nothing | Run the game windowed/borderless, focus it, and run Jarvis at the same elevation; anti-cheat can block synthetic input. |
 | `Host … is not allowlisted` | Add the exact host or `*.domain` to `integrations.http.allowedHosts`. |
 | PDF text is missing | Scanned PDFs need OCR; install `pypdf` for better text extraction. |
 | Port busy | Change `server.port` in config or stop the other process. |
@@ -294,7 +298,7 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
           automations.mjs (schedules/webhooks), store.mjs (SQLite), telegram.mjs,
           skills.mjs, config.mjs, selfcheck.mjs, transcribe.mjs, whisper-local.py,
-          browser.mjs, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
+          browser.mjs, desktop.mjs, desktop-helper.ps1, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
           github.mjs, git.mjs, http.mjs
 web/      index.html, style.css, app.js (no build step)
 skills/   research, coding
