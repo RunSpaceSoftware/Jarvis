@@ -7,6 +7,29 @@ import { assertPublicHost } from './netguard.mjs';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let active = null;
 
+const NAMED_KEYS = {
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+  Enter: { key: 'Enter', code: 'Enter', vk: 13 },
+  Space: { key: ' ', code: 'Space', vk: 32 },
+  Escape: { key: 'Escape', code: 'Escape', vk: 27 },
+  Tab: { key: 'Tab', code: 'Tab', vk: 9 },
+  Backspace: { key: 'Backspace', code: 'Backspace', vk: 8 }
+};
+
+export function keySpec(name) {
+  const raw = String(name || '');
+  if (NAMED_KEYS[raw]) return NAMED_KEYS[raw];
+  if (/^[a-z]$/i.test(raw)) {
+    const up = raw.toUpperCase();
+    return { key: raw.toLowerCase(), code: 'Key' + up, vk: up.charCodeAt(0), text: raw.toLowerCase() };
+  }
+  if (/^[0-9]$/.test(raw)) return { key: raw, code: 'Digit' + raw, vk: raw.charCodeAt(0), text: raw };
+  throw new Error('Unsupported key "' + raw + '". Use arrows, letters, digits, Enter, Space, Escape, Tab or Backspace.');
+}
+
 function candidates(cfg) {
   const out = [];
   if (cfg.integrations?.browser?.path) out.push(cfg.integrations.browser.path);
@@ -184,11 +207,10 @@ class Browser {
       '--disable-sync',
       '--disable-crash-reporter',
       '--disable-breakpad',
-      '--disable-gpu',
       '--remote-allow-origins=*',
       'about:blank'
     ];
-    if (this.cfg.integrations?.browser?.headless) args.unshift('--headless=new');
+    if (this.cfg.integrations?.browser?.headless) args.unshift('--headless=new', '--disable-gpu');
     const log = fs.openSync(path.join(profile, 'browser.log'), 'a');
     this.proc = spawn(exe, args, { detached: true, stdio: ['ignore', 'ignore', log], windowsHide: true });
     try { fs.closeSync(log); } catch {}
@@ -245,6 +267,32 @@ class Browser {
     return this.snapshot();
   }
 
+  async press(name, hold) {
+    await this.ensure();
+    const k = keySpec(name);
+    const raw = Number(hold);
+    const ms = Number.isFinite(raw) ? Math.max(0, Math.min(5000, raw)) : 80;
+    const down = { type: 'keyDown', key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk };
+    if (k.text) down.text = k.text;
+    await this.cdp.send('Input.dispatchKeyEvent', down);
+    await sleep(ms);
+    await this.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk });
+    await sleep(120);
+    return this.snapshot();
+  }
+
+  async clickAt(x, y) {
+    await this.ensure();
+    const px = Number(x);
+    const py = Number(y);
+    if (!Number.isFinite(px) || !Number.isFinite(py) || px < 0 || py < 0) throw new Error('x and y must be non-negative viewport coordinates');
+    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py });
+    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', buttons: 1, clickCount: 1 });
+    await this.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', buttons: 0, clickCount: 1 });
+    await sleep(300);
+    return this.snapshot();
+  }
+
   async screenshot() {
     await this.ensure();
     const r = await this.cdp.send('Page.captureScreenshot', { format: 'png' });
@@ -291,8 +339,13 @@ export async function browserTool(args = {}, cfg) {
   const action = String(args.action || 'snapshot');
   if (action === 'open') return format(await b.open(args.url, { allowLocal: Boolean(cfg?.integrations?.browser?.allowLocal) }));
   if (action === 'snapshot') return format(await b.snapshot());
-  if (action === 'click') { if (!args.ref) throw new Error('ref is required'); return format(await b.click(args.ref)); }
+  if (action === 'click') {
+    if (args.x != null || args.y != null) return format(await b.clickAt(args.x, args.y));
+    if (!args.ref) throw new Error('ref is required unless x/y are given');
+    return format(await b.click(args.ref));
+  }
   if (action === 'type') { if (!args.ref) throw new Error('ref is required'); return format(await b.type(args.ref, args.text ?? '', Boolean(args.submit))); }
+  if (action === 'press') { if (!args.key) throw new Error('key is required'); return format(await b.press(args.key, args.hold)); }
   if (action === 'screenshot') return 'Screenshot saved in the workspace: ' + await b.screenshot();
   if (action === 'close') { await b.close(); return 'Browser closed.'; }
   throw new Error('Unknown browser action: ' + action);

@@ -4,9 +4,11 @@ import { isPrivateAddress, assertPublicUrl, safeFetchText } from './netguard.mjs
 import { originProblem, tokenOk, allowedHostSet, linkTokenOk } from './auth.mjs';
 import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestion, pendingQuestionForMessage, clearApprovalGrants, approvalGrants } from './approvals.mjs';
 import { executeTool } from './tools.mjs';
-import { mergeConfig, isLocalBase } from './config.mjs';
+import { mergeConfig, isLocalBase, normaliseModelBase } from './config.mjs';
 import { normaliseAutomationInput, describeAutomation, automationPrompt, newWebhookToken } from './automations.mjs';
 import { transcribeAudio } from './transcribe.mjs';
+import { keySpec } from './browser.mjs';
+import { desktopKeySpec } from './desktop.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
@@ -353,4 +355,23 @@ test('isLocalBase parses the hostname instead of searching the string', () => {
   assert.equal(isLocalBase('http://127.0.0.1:1234/v1'), true);
   assert.equal(isLocalBase('https://evil.example/localhost'), false);
   assert.equal(isLocalBase('https://localhost.evil.example/v1'), false);
+});
+
+test('browser keySpec maps game keys and rejects unknown names', () => {
+  assert.deepEqual(keySpec('ArrowLeft'), { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 });
+  assert.deepEqual(keySpec('a'), { key: 'a', code: 'KeyA', vk: 65, text: 'a' });
+  assert.throws(() => keySpec('F13'), /Unsupported key/);
+});
+
+test('desktopKeySpec maps native game keys and rejects unknown names', () => {
+  assert.deepEqual(desktopKeySpec('w'), { name: 'W', vk: 87 });
+  assert.deepEqual(desktopKeySpec(' '), { name: 'Space', vk: 32 });
+  assert.deepEqual(desktopKeySpec('F12'), { name: 'F12', vk: 123 });
+  assert.throws(() => desktopKeySpec('F13'), /Unsupported key/);
+});
+
+test('normaliseModelBase accepts a full chat-completions URL', () => {
+  assert.equal(normaliseModelBase('https://integrate.api.nvidia.com/v1/chat/completions'), 'https://integrate.api.nvidia.com/v1');
+  assert.equal(normaliseModelBase('https://api.openai.com/v1/chat/completions/'), 'https://api.openai.com/v1');
+  assert.equal(normaliseModelBase('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/v1');
 });

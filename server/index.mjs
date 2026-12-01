@@ -1,9 +1,10 @@
 import http from 'node:http';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig, publicConfig, ensureWorkspace, workspaceDir, mergeConfig as mergeDeep, CONFIG_PATH, SECRETS_DIR, DATA_DIR } from './config.mjs';
+import { loadConfig, saveConfig, publicConfig, ensureWorkspace, workspaceDir, normaliseModelBase, mergeConfig as mergeDeep, CONFIG_PATH, SECRETS_DIR, DATA_DIR } from './config.mjs';
 import * as store from './store.mjs';
 import { Agent, bus } from './agent.mjs';
 import { Telegram } from './telegram.mjs';
@@ -13,6 +14,9 @@ import { listApprovals, resolveApproval, answerQuestion, approvalGrants, clearAp
 import { loadToken, allowedHostSet, originProblem, tokenOk, linkTokenOk, sessionCookie } from './auth.mjs';
 import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
 import { transcribeAudio, MAX_TRANSCRIBE_BYTES } from './transcribe.mjs';
+
+// VPN DNS often returns a synthetic IPv6 address first; native fetch otherwise stalls.
+dns.setDefaultResultOrder('ipv4first');
 
 const WEB_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'web');
 const TTS_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'edge-tts-stream.py');
@@ -609,6 +613,7 @@ async function api(req, res, url) {
       catch (err) { return sendJson(res, 400, { ok: false, error: err.message }); }
     }
     mergeDeep(cfg, patch);
+    if (patch.model) cfg.model.baseUrl = normaliseModelBase(cfg.model.baseUrl);
     saveConfig(cfg);
     if (cfg.agent.autopilot) { agent.scheduleWake(); agent.pump().catch(() => {}); }
     if (body.telegram) telegram.restart().catch(() => {});
