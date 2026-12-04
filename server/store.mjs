@@ -72,10 +72,6 @@ export function activeSession() {
 export function setActiveSession(id) {
   kvSet('session_id', id);
 }
-export function renameSession(id, title) {
-  db.prepare('UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?').run(title, now(), id);
-}
-
 const messageRow = (r) => ({
   id: r.id, session_id: r.session_id, role: r.role, content: r.content, tool_calls: P(r.tool_calls),
   tool_call_id: r.tool_call_id, name: r.name, created_at: r.created_at, hidden: r.hidden,

@@ -123,11 +123,9 @@ Speech is recorded with the browser microphone and sent to the selected speech-t
 | `list_skills` / `use_skill` | Load a skill's full instructions |
 | `browser` | Open a real Chrome/Edge window, snapshot, click, type, press game keys, screenshot |
 | `desktop` | Windows screen capture and keyboard/mouse control for native games |
-| `google` | Gmail list/read/send and Google Calendar list/create |
 | `read_document` | Extract text from PDF, DOCX, XLS/XLSX, PPTX, CSV and text files (legacy `.xls` needs `pip install xlrd`) |
 | `see_image` | Analyze screenshots and photos with the configured vision model |
 | `git` | Read-only status, diff, log and show |
-| `github` | GitHub REST API with a token |
 | `http_request` | Allowlisted HTTP calls and outbound webhooks |
 | `ask_user` | Ask a blocking question in the HUD and Telegram; options or free text |
 | `send_telegram` | Message you from a mission |
@@ -142,15 +140,15 @@ File tools are restricted to the configured workspace. Shell commands are disabl
 
 **Desktop games (Windows).** The `desktop` tool captures the full virtual screen and sends keyboard/mouse input (including click and drag) to the focused window. The first desktop action asks for approval; choose **This session** to stop prompting on every move. Start the game in windowed or borderless mode, focus it, then screenshot and inspect with `see_image`. Synthetic input can be blocked by anti-cheat, UAC, or elevated games; run Jarvis at the same elevation as the game. Raw-input mouse look may need to be disabled in the game settings. Because Jarvis reasons from a screenshot each step, turn-based and strategy games work best; Minecraft and Skyrim can be walked, looked around, and navigated through menus, but not played frame-perfectly.
 
-**Google Gmail + Calendar.** One-time setup:
+**Google Workspace (Gmail, Calendar).** Jarvis talks to the official Google MCP servers, so there is no custom Google API code to maintain. One-time setup:
 
-1. In Google Cloud Console, enable **Gmail API** and **Google Calendar API**.
-2. Create an OAuth client of type **Desktop app**, download the JSON, and save it as `secrets/google_client.json`. While the app is in Testing, add your Google account as a test user.
-3. Run `npm run google-auth`, open the printed URL, and approve access. The refresh token is saved to `secrets/google_token.json`.
+1. In Google Cloud Console, enable the **Gmail MCP API** (`gmailmcp.googleapis.com`) and **Google Calendar MCP API** (`calendarmcp.googleapis.com`).
+2. Create an OAuth client of type **Desktop app**, tick **Use this client for an AI-powered agent**, and save the JSON as `secrets/google_client.json`. While the app is in Testing, add your account as a test user.
+3. Run `npm run google-auth`, open the printed URL, and approve access. The refresh token is saved to `secrets/google_token.json`; Jarvis mints short-lived access tokens for both MCP servers from it.
 
-`google` actions: `status`, `email_list`, `email_read`, `email_send`, `calendar_list`, `calendar_create`. Sending email and creating events pause for your approval (see section 12).
+Both servers ship in the default `mcpServers` config, so there is nothing else to wire up. If the account is not connected they report `needs_auth` instead of failing the whole harness. Tool calls fail with an *API has not been used* message until both MCP APIs are enabled; the error carries the exact enable link.
 
-**GitHub.** Save a fine-grained token in `secrets/github_token.txt`. The `github` tool takes `method`, `path` (for example `/repos/owner/repo/issues`), and optional `body`. Anything other than GET waits for your approval (see section 12).
+**GitHub.** Save a fine-grained token in `secrets/github_token.txt` (or set `GITHUB_TOKEN`) and restart. Jarvis uses the official GitHub MCP server at `https://api.githubcopilot.com/mcp/`: 43 tools for context, repositories, issues and pull requests. Reads run directly; writes wait for your approval (see section 12).
 
 **HTTP/webhooks.** Add allowed hostnames to `config/config.json`:
 
@@ -168,14 +166,16 @@ Add servers in **MCP** or edit `config/config.json`:
 
 ```json
 {
-  "mcpServers": {
-    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."], "enabled": true },
-    "remote": { "url": "https://example.com/mcp", "headers": {}, "enabled": true }
-  }
+ "mcpServers": {
+ "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."], "enabled": true },
+ "remote": { "url": "https://example.com/mcp", "headers": {}, "enabled": true }
+ }
 }
 ```
 
 Stdio servers are newline-delimited JSON-RPC child processes; HTTP servers use streamable HTTP with session IDs. Tools are exposed as `mcp__name__tool` and appear in the agent's tool list automatically. Use **restart** after changing a server's config.
+
+The defaults include `github` (`Authorization: Bearer ${GITHUB_TOKEN}` plus a toolsets header), `gmail` and `calendar` (both `google: true`). A `${NAME}` value is filled from the environment or `secrets/<name>.txt`, so tokens never sit in the config; a missing token turns that server into `needs_auth` until you supply one. `google: true` servers mint a bearer token from `secrets/google_token.json` on every call.
 
 ## 8. Skills
 
@@ -257,7 +257,7 @@ Only the first program name is checked; arguments are passed literally. Commands
 
 **API lockdown.** Any website you visit can make your browser send requests to `127.0.0.1`, so being bound to localhost is not enough. Every request must carry a `Host` of `127.0.0.1`, `localhost` or `[::1]` plus the port (add other names to `server.allowedHosts`), must not be cross-site (`Origin` / `Sec-Fetch-Site`), must send `application/json` for bodies (except the `application/octet-stream` database restore upload and typed attachment uploads), and must present the session token. The token is generated once, printed as the sign-in link, and kept in an HttpOnly, SameSite=Strict cookie; scripts can send `Authorization: Bearer <token>` or `X-Jarvis-Token`. Only `/api/health` is open. Responses carry a Content-Security-Policy, `nosniff` and no-framing headers. MCP servers added through the API must use a bare program name that is on the command allowlist, and API config changes can no longer set the paired Telegram chat or unknown safety keys.
 
-**Approvals and questions.** Sending email, creating calendar events, GitHub writes and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Once**, **This session**, **Always** and **Deny** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too, with one grant per program rather than per exact command. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
+**Approvals and questions.** Sending email, creating calendar events, GitHub writes, MCP tools that write, and non-GET `http_request` calls pause until you approve them. The prompt shows the exact action built from the tool arguments in the HUD and on Telegram, with **Once**, **This session**, **Always** and **Deny** buttons; `/approve <id>` and `/deny <id>` still work. A `confirm=true` from the model is ignored. Unanswered requests are denied after `agent.approvalTimeoutSec` (default 300), and Stop denies them immediately. `safety.approveShell` (on by default) gates every shell command too, with one grant per program rather than per exact command. `ask_user` posts a blocking question to the same two places: tap an option, type an answer in the HUD, or reply to the Telegram question message. Set `safety.requireApproval` to `false` only if you want model-only confirmation, which is not recommended.
 
 **Outbound requests.** `web_fetch` refuses loopback, private, link-local and cloud-metadata addresses, validates every redirect hop, checks the address at connect time (so DNS rebinding cannot swap it afterwards) and caps response size. The `browser` tool refuses local and private targets unless `integrations.browser.allowLocal` is `true` (needed to test a dev server). Output from web, email, document, GitHub, HTTP and MCP tools is fenced as untrusted data before the model sees it. That lowers prompt-injection risk but cannot remove it, which is why approvals exist.
 
@@ -283,7 +283,8 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 | Local model download is slow | The first run downloads the model; later runs use the Hugging Face cache. `base.en` is much smaller than `small.en` or `large-v3`. |
 | Transcription API 401/404 | Cloud mode only: check the API base URL, model name and key; the chat provider may not host an audio model. |
 | MCP server fails | Run its command manually once (`npx -y …`); check Node is on PATH. |
-| Google says not connected | Save `secrets/google_client.json`, enable Gmail + Calendar APIs, then run `npm run google-auth`. |
+| MCP tool says *API has not been used* | Enable that Google MCP API with the link in the error, wait a minute, then restart the server. |
+| Google MCP says `needs_auth` | Save `secrets/google_client.json`, enable the Gmail and Calendar MCP APIs, then run `npm run google-auth`. |
 | Browser will not start | Set `integrations.browser.path` to `chrome.exe` or `msedge.exe`; make sure no other process owns the debug port. |
 | Desktop input does nothing | Run the game windowed/borderless, focus it, and run Jarvis at the same elevation; anti-cheat can block synthetic input. |
 | `Host … is not allowlisted` | Add the exact host or `*.domain` to `integrations.http.allowedHosts`. |
@@ -298,8 +299,8 @@ Task Scheduler → Create Task → Trigger *At log on* → Action *Start a progr
 server/   index.mjs (HTTP + SSE), agent.mjs (loop), llm.mjs, tools.mjs, mcp.mjs,
           automations.mjs (schedules/webhooks), store.mjs (SQLite), telegram.mjs,
           skills.mjs, config.mjs, selfcheck.mjs, transcribe.mjs, whisper-local.py,
-          browser.mjs, desktop.mjs, desktop-helper.ps1, google.mjs, google-auth.mjs, docs.mjs, docs.py, vision.mjs,
-          github.mjs, git.mjs, http.mjs
+ browser.mjs, desktop.mjs, desktop-helper.ps1, google-auth.mjs, google-token.mjs, docs.mjs, docs.py, vision.mjs,
+ git.mjs, http.mjs
 web/      index.html, style.css, app.js (no build step)
 skills/   research, coding
 secrets/  model_key.txt, transcribe_key.txt, telegram_token.txt (gitignored)

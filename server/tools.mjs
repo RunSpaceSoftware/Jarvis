@@ -6,15 +6,25 @@ import { safeFetchText } from './netguard.mjs';
 import { SECRETS_DIR, ensureWorkspace } from './config.mjs';
 import * as store from './store.mjs';
 import { getSkill, listSkills } from './skills.mjs';
+
+// Tool output that comes from outside the machine: such turns can create untrusted memories.
+export const UNTRUSTED_TOOLS = new Set(['web_fetch', 'web_search', 'browser', 'desktop', 'read_document', 'see_image', 'http_request']);
+
+
+
+export function parseTags(raw) {
+  try { const v = JSON.parse(raw || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+}
 import { browserTool } from './browser.mjs';
 import { desktopTool } from './desktop.mjs';
-import { googleTool } from './google.mjs';
 import { readDocument } from './docs.mjs';
 import { seeImage } from './vision.mjs';
-import { githubTool } from './github.mjs';
 import { gitTool } from './git.mjs';
 import { httpTool } from './http.mjs';
 import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
+
+// MCP tools that can change outside state pause for approval unless the server marks them read-only.
+const MCP_WRITE_RE = /(^|__)(add|accept|approve|archive|assign|close|comment|create|delete|dismiss|edit|fork|forward|label|lock|merge|move|pin|push|reopen|reply|rename|restore|run|send|set|share|star|submit|transfer|trigger|trash|unlock|unpin|unstar|update|upload|write)(_|$)/i;
 
 const MAX_OUT = 20000;
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'secrets', '.diag', 'dist', 'build', '__pycache__', '.venv']);
@@ -377,11 +387,9 @@ export const TOOL_DEFS = [
   { type: 'function', function: { name: 'use_skill', description: 'Load the full instructions of a skill before doing the matching kind of work.', parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } } },
   { type: 'function', function: { name: 'browser', description: 'Control a real Chrome/Edge window. Actions: open, snapshot, click, type, press, screenshot, close. click accepts an element ref or canvas x/y; press sends one game key (arrows, WASD, Enter, Space, Escape) with optional hold in ms.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['open', 'snapshot', 'click', 'type', 'press', 'screenshot', 'close'] }, url: { type: 'string', description: 'For open: full http(s) URL' }, ref: { type: 'string', description: 'Element ref from the latest snapshot' }, x: { type: 'number', description: 'For click: viewport x coordinate' }, y: { type: 'number', description: 'For click: viewport y coordinate' }, key: { type: 'string', description: 'For press: ArrowUp, ArrowDown, ArrowLeft, ArrowRight, w/a/s/d, Enter, Space, Escape, Tab or Backspace' }, hold: { type: 'number', description: 'For press: milliseconds to hold (0-5000, default 80)' }, text: { type: 'string', description: 'For type' }, submit: { type: 'boolean', description: 'For type: submit the form or press Enter' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'desktop', description: 'Control the Windows screen, keyboard and mouse for native games and apps. Actions: screenshot, windows, focus, click, drag, key, look, scroll, close. Screenshot returns a workspace path; inspect it with see_image. Start the game in windowed or borderless mode. Synthetic input may not work in elevated windows or games with anti-cheat; approval is required once per session.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['screenshot', 'windows', 'focus', 'click', 'drag', 'key', 'look', 'scroll', 'close'] }, window: { type: 'string', description: 'For focus: part of the window title or process name, e.g. Minecraft or Skyrim' }, x: { type: 'number', description: 'For click/drag: x coordinate in the screenshot' }, y: { type: 'number', description: 'For click/drag: y coordinate in the screenshot' }, x2: { type: 'number', description: 'For drag: end x coordinate' }, y2: { type: 'number', description: 'For drag: end y coordinate' }, button: { type: 'string', enum: ['left', 'right'], description: 'For click' }, hold: { type: 'number', description: 'For click/key: hold duration in ms (0-10000)' }, double: { type: 'boolean', description: 'For click: double-click' }, key: { type: 'string', description: 'For key: W/A/S/D, arrows, F1-F12, Shift, Control, Alt, Enter, Space, Escape, Tab or Backspace' }, repeat: { type: 'number', description: 'For key: repeat count (1-20)' }, dx: { type: 'number', description: 'For look: relative horizontal mouse movement' }, dy: { type: 'number', description: 'For look: relative vertical mouse movement' }, amount: { type: 'number', description: 'For scroll: wheel notches, negative scrolls down' } }, required: ['action'] } } },
-  { type: 'function', function: { name: 'google', description: 'Read Gmail and Google Calendar, or send email/create events. Actions: status, email_list, email_read, email_send, calendar_list, calendar_create. email_send and calendar_create pause for user approval in the interface or Telegram; make the call normally and wait.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['status', 'email_list', 'email_read', 'email_send', 'calendar_list', 'calendar_create'] }, query: { type: 'string', description: 'Gmail search query, e.g. from:alice is:unread' }, max: { type: 'number' }, id: { type: 'string', description: 'Gmail message id' }, to: { type: 'string' }, subject: { type: 'string' }, body: { type: 'string' }, from: { type: 'string', description: 'Calendar window start (ISO date or date-time)' }, toDate: { type: 'string', description: 'Calendar window end' }, summary: { type: 'string' }, start: { type: 'string', description: 'ISO 8601 with offset, e.g. 2026-05-01T10:00:00-04:00, or YYYY-MM-DD for all-day' }, end: { type: 'string', description: 'Same format as start; all-day end is exclusive' }, description: { type: 'string' }, confirm: { type: 'boolean' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'read_document', description: 'Extract text from a workspace document: PDF, DOCX, XLS/XLSX, PPTX, CSV, Markdown, HTML, JSON or plain text. Scanned PDFs may need OCR.', parameters: { type: 'object', properties: { path: pathProp }, required: ['path'] } } },
   { type: 'function', function: { name: 'see_image', description: 'Analyze a workspace image with the configured vision model. Use for screenshots, photos, charts, and reading visible text.', parameters: { type: 'object', properties: { path: pathProp, prompt: { type: 'string', description: 'What to look for' } }, required: ['path'] } } },
   { type: 'function', function: { name: 'git', description: 'Read-only Git inspection in the workspace: status, diff, log, show. Does not commit or push.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['status', 'diff', 'log', 'show'] }, path: { type: 'string', description: 'Optional path for diff' }, staged: { type: 'boolean' }, max: { type: 'number' }, ref: { type: 'string', description: 'For show, default HEAD' } }, required: ['action'] } } },
-  { type: 'function', function: { name: 'github', description: 'Call the GitHub REST API with the token in secrets/github_token.txt. Use GET freely; POST/PATCH/PUT/DELETE pause for user approval in the interface or Telegram.', parameters: { type: 'object', properties: { method: { type: 'string', enum: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] }, path: { type: 'string', description: 'API path, e.g. /repos/owner/repo/issues' }, body: { description: 'JSON object or string' }, confirm: { type: 'boolean' } }, required: ['path'] } } },
   { type: 'function', function: { name: 'http_request', description: 'Send an allowlisted HTTP request for APIs and webhooks. The hostname must be listed in integrations.http.allowedHosts. Use auth="name" to read a bearer token from secrets/http_name.txt.', parameters: { type: 'object', properties: { method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] }, url: { type: 'string' }, headers: { type: 'object' }, body: { description: 'String or JSON object' }, auth: { type: 'string', description: 'Secret name for a Bearer token' }, timeoutSec: { type: 'number' } }, required: ['url'] } } },
   { type: 'function', function: { name: 'ask_user', description: 'Ask the user a blocking question. It appears in the interface and the paired Telegram chat; the call waits until they answer. Use options for clear choices, or leave them out for a free-text answer. Use this when a required decision or missing detail truly blocks progress.', parameters: { type: 'object', properties: { question: { type: 'string', description: 'The question to ask' }, options: { type: 'array', items: { type: 'string' }, maxItems: 4, description: 'Optional 2-4 short choices' } }, required: ['question'] } } },
   { type: 'function', function: { name: 'send_telegram', description: 'Send the user a Telegram message right now. Use for meaningful updates or when you need a decision.', parameters: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] } } },
@@ -450,7 +458,15 @@ export async function executeTool(name, args, ctx) {
   const cfg = ctx.cfg;
   if (ctx.signal?.aborted) return 'ERROR: Stopped.';
   try {
-    if (ctx.mcp?.has(name)) {
+ if (ctx.mcp && String(name).startsWith('mcp__')) {
+ if (!ctx.mcp.info?.(name)) await ctx.mcp.ensure?.(ctx.mcp.nameForTool?.(name), true);
+ if (!ctx.mcp.info?.(name)) throw new Error('Unknown tool: ' + name + (ctx.mcp.toolHint?.(name) || ''));
+      const info = ctx.mcp.info?.(name) || {};
+      if (info.readOnly !== true && MCP_WRITE_RE.test(String(info.tool || name))) {
+        const body = JSON.stringify(args || {}).slice(0, 600);
+        const label = (info.server || 'mcp') + ' · ' + (info.tool || name);
+        await gate(ctx, 'mcp · ' + label, 'Run ' + label + '\n\n' + body, 'mcp:' + (info.server || '') + ':' + (info.tool || name), 'MCP · ' + (info.server || name));
+      }
       const out = await ctx.mcp.call(name, args || {});
       return truncate(out);
     }
@@ -563,8 +579,11 @@ export async function executeTool(name, args, ctx) {
         return truncate(await webSearch(args.query, ctx.signal), 12000);
       }
       case 'remember': {
-        if (!args?.text) throw new Error('text is required');
-        const id = store.addMemory(String(args.text), args.kind || 'fact', args.tags || '');
+        const text = String(args?.text || '').slice(0, 800);
+ if (!text.trim()) throw new Error('text is required');
+ const tags = new Set(parseTags(args?.tags).map((t) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6));
+        if (ctx.agent?.turnUntrusted) tags.add('untrusted-source');
+ const id = store.addMemory(text, args.kind || 'fact', [...tags].join(','));
         ctx.emit?.('memory', { action: 'added', id });
         return 'Remembered (#' + id + ').';
       }
@@ -693,16 +712,6 @@ export async function executeTool(name, args, ctx) {
         await gate(ctx, 'desktop · ' + action, 'Allow screen capture and keyboard/mouse control?\nAction: ' + action + (args?.window ? '\nWindow: ' + String(args.window).slice(0, 120) : '') + '\n\nThis can operate any visible window, not just the game.', 'desktop:control', 'Desktop · screen and input');
         return truncate(await desktopTool(args, cfg));
       }
-      case 'google': {
-        const action = String(args?.action || '');
-        let approved = false;
-        if (action === 'email_send') {
-          approved = await gate(ctx, 'google · send email', 'Send email\nTo: ' + String(args.to || '') + '\nSubject: ' + String(args.subject || '') + '\n\n' + String(args.body || '').slice(0, 1000), 'google:email_send', 'Google · email');
-        } else if (action === 'calendar_create') {
-          approved = await gate(ctx, 'google · create event', 'Create calendar event\n' + String(args.summary || '') + '\n' + String(args.start || '') + ' → ' + String(args.end || '') + (args.description ? '\n' + String(args.description).slice(0, 500) : ''), 'google:calendar_create', 'Google · calendar');
-        }
-        return truncate(await googleTool(approved ? { ...args, confirm: true } : args));
-      }
       case 'read_document': {
         const abs = resolveSafe(args.path, cfg);
         if (!fs.existsSync(abs)) throw new Error('File not found: ' + args.path);
@@ -716,15 +725,6 @@ export async function executeTool(name, args, ctx) {
       }
       case 'git': {
         return truncate(await gitTool(args, cfg));
-      }
-      case 'github': {
-        const method = String(args?.method || 'GET').toUpperCase();
-        let approved = false;
-        if (method !== 'GET') {
-          const body = args.body == null ? '' : (typeof args.body === 'string' ? args.body : JSON.stringify(args.body));
-          approved = await gate(ctx, 'github · ' + method, method + ' https://api.github.com' + String(args.path || '') + (body ? '\n\n' + body.slice(0, 800) : ''), 'github:' + method, 'GitHub · ' + method);
-        }
-        return truncate(await githubTool(approved ? { ...args, confirm: true } : args));
       }
       case 'http_request': {
         const method = String(args?.method || 'GET').toUpperCase();

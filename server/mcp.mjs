@@ -1,7 +1,56 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { ROOT } from './config.mjs';
+import { ROOT, SECRETS_DIR } from './config.mjs';
+import { googleAccessToken, googleConnected } from './google-token.mjs';
 
 const PROTOCOL = '2024-11-05';
+
+const VAR_RE = /\$\{([A-Z0-9_]+)\}/g;
+
+function secretFor(name) {
+ const file = path.join(SECRETS_DIR, name.toLowerCase() + '.txt');
+ if (!fs.existsSync(file)) return '';
+ try { return fs.readFileSync(file, 'utf8').trim(); } catch { return ''; }
+}
+
+// Fills ${NAME} with a secret file (secrets/name.txt) or an environment variable.
+export function resolveVars(input, missing = new Set()) {
+ if (typeof input === 'string') {
+  return input.replace(VAR_RE, (_, name) => {
+   const value = process.env[name] || secretFor(name);
+   if (!value) { missing.add(name); return ''; }
+   return value;
+  });
+ }
+ if (Array.isArray(input)) return input.map((v) => resolveVars(v, missing));
+ if (input && typeof input === 'object') {
+  const out = {};
+  for (const [k, v] of Object.entries(input)) out[k] = resolveVars(v, missing);
+  return out;
+ }
+ return input;
+}
+
+function needsAuth(message) {
+ const err = new Error(message);
+ err.code = 'NEEDS_AUTH';
+ return err;
+}
+
+const NET_RE = /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket/i;
+
+async function fetchRetry(url, opts, tries = 3) {
+ for (let i = 1; ; i++) {
+  try { return await fetch(url, opts); } catch (err) {
+ if (i >= tries || !NET_RE.test(String(err?.message) + String(err?.cause?.code))) {
+ if (/^fetch failed$/.test(String(err?.message))) throw new Error('fetch failed (' + (err?.cause?.code || err?.cause?.errno || 'network') + ')');
+ throw err;
+ }
+   await new Promise((r) => setTimeout(r, 250 * i));
+  }
+ }
+}
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -119,32 +168,44 @@ class HttpClient {
     this.tools = [];
   }
 
-  headers() {
-    const h = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(this.conf.headers || {}) };
-    if (this.sessionId) h['mcp-session-id'] = this.sessionId;
-    return h;
-  }
+ async headers() {
+ const h = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...(this.conf.headers || {}) };
+ if (this.conf.getHeaders) Object.assign(h, await this.conf.getHeaders());
+ if (this.sessionId) h['mcp-session-id'] = this.sessionId;
+ return h;
+ }
 
-  async post(body) {
-    const res = await fetch(this.url, { method: 'POST', headers: this.headers(), body: JSON.stringify(body) });
-    const sid = res.headers.get('mcp-session-id');
-    if (sid) this.sessionId = sid;
-    if (!res.ok) throw new Error('MCP HTTP ' + res.status + ': ' + (await res.text()).slice(0, 300));
-    if (res.status === 202 || res.status === 204) return null;
-    const text = await res.text();
-    if (!text.trim()) return null;
-    if ((res.headers.get('content-type') || '').includes('text/event-stream')) {
-      for (const block of text.split('\n\n')) {
-        for (const line of block.split('\n')) {
-          if (line.startsWith('data:')) {
-            try { const msg = JSON.parse(line.slice(5).trim()); if (msg.id === body.id) return msg; } catch {}
-          }
-        }
-      }
-      return null;
-    }
-    return JSON.parse(text);
-  }
+ async post(body) {
+ const res = await fetchRetry(this.url, { method: 'POST', headers: await this.headers(), body: JSON.stringify(body) }, this.conf.retries || 3);
+ const sid = res.headers.get('mcp-session-id');
+ if (sid) this.sessionId = sid;
+ if (res.status === 202 || res.status === 204) return null;
+ const text = await res.text();
+ const ct = res.headers.get('content-type') || '';
+ let msg = null;
+ if (text.trim()) {
+ if (ct.includes('text/event-stream')) {
+ for (const block of text.split('\n\n')) {
+ if (msg) break;
+ for (const line of block.split('\n')) {
+ if (!line.startsWith('data:')) continue;
+ try { const m = JSON.parse(line.slice(5).trim()); if (m.id === body.id) { msg = m; break; } } catch {}
+ }
+ }
+ } else {
+ try { msg = JSON.parse(text); } catch {}
+ }
+ }
+ if (!res.ok) {
+ // Google Workspace MCP answers some valid JSON-RPC results with HTTP 403; trust the payload, not the status.
+ if (msg && (msg.result !== undefined || msg.error)) {
+ this.conf.onLog?.(this.name, 'HTTP ' + res.status + ' answered ' + (body.method || 'request') + '; using the JSON-RPC payload');
+ return msg;
+ }
+ throw new Error('MCP HTTP ' + res.status + ': ' + text.slice(0, 300));
+ }
+ return msg;
+ }
 
   async request(method, params) {
     const id = this.nextId++;
@@ -179,42 +240,92 @@ export class McpManager {
     this.clients = new Map();
     this.status = new Map();
     this.toolMap = new Map();
+ this.starting = new Map();
+ this.lastRevive = new Map();
   }
 
-  confFor(name) {
-    const raw = this.cfg.mcpServers?.[name];
-    if (!raw) return null;
-    return {
-      ...raw,
-      onLog: (n, line) => this.emit('log', { level: 'mcp', text: n + ': ' + line }),
-      onExit: (n, code) => {
-        this.status.set(n, { name: n, state: 'stopped', error: 'exited ' + code, tools: 0 });
-        this.emit('mcp', this.list());
-      }
-    };
-  }
+ confFor(name) {
+ const raw = this.cfg.mcpServers?.[name];
+ if (!raw) return null;
+ if (raw.google && !googleConnected()) throw needsAuth('Google account not connected. Run npm run google-auth.');
+ const missing = new Set();
+ const resolved = resolveVars({ command: raw.command, args: raw.args, env: raw.env, url: raw.url, headers: raw.headers }, missing);
+ if (missing.size) {
+ const varName = [...missing][0];
+ throw needsAuth('Missing ' + [...missing].join(', ') + '. Save secrets/' + varName.toLowerCase() + '.txt or set the ' + varName + ' environment variable.');
+ }
+ const conf = {
+ ...raw,
+ ...resolved,
+ onLog: (n, line) => this.emit('log', { level: 'mcp', text: n + ': ' + line }),
+ onExit: (n, code) => {
+ this.status.set(n, { name: n, state: 'stopped', error: 'exited ' + code, tools: 0 });
+ this.emit('mcp', this.list());
+ }
+ };
+if (raw.google) { conf.retries = 5; conf.getHeaders = async () => ({ Authorization: 'Bearer ' + await googleAccessToken() }); }
+ return conf;
+ }
 
-  async startOne(name) {
-    const conf = this.confFor(name);
-    if (!conf) throw new Error('Unknown MCP server: ' + name);
-    await this.stopOne(name);
-    this.status.set(name, { name, state: 'starting', tools: 0 });
-    this.emit('mcp', this.list());
-    const client = conf.url ? new HttpClient(name, conf) : new StdioClient(name, conf);
-    try {
-      await client.start();
-      this.clients.set(name, client);
-      this.status.set(name, { name, state: 'ready', tools: (client.tools || []).length, transport: conf.url ? 'http' : 'stdio' });
-      this.rebuildToolMap();
-      this.emit('mcp', this.list());
-      return client;
-    } catch (err) {
-      client.close();
-      this.status.set(name, { name, state: 'error', tools: 0, error: err.message });
-      this.emit('mcp', this.list());
-      throw err;
-    }
-  }
+ // A configured server that failed to start is revived on demand, at most once every 30s.
+ nameForTool(fullName) {
+ const rest = String(fullName).replace(/^mcp__/, '');
+ for (const name of [...new Set([...Object.keys(this.cfg.mcpServers || {}), ...this.clients.keys()])].sort((a, b) => b.length - a.length)) {
+ if (rest.startsWith(name + '__')) return name;
+ }
+ return null;
+ }
+
+ toolHint(fullName) {
+ const server = this.nameForTool(fullName);
+ const client = server && this.clients.get(server);
+ if (!client) return '';
+ const names = (client.tools || []).map((t) => t.name);
+ const near = names.filter((n) => n.split('_')[0] === String(fullName).split('__').pop().split('_')[0]);
+ const shown = (near.length ? near : names).slice(0, 12);
+ return shown.length ? '. ' + server + ' has: ' + shown.join(', ') + (names.length > shown.length ? ', …' : '') : '';
+ }
+
+ async ensure(name, force = false) {
+ if (this.clients.has(name)) return this.clients.get(name);
+ const raw = this.cfg.mcpServers?.[name];
+ if (!raw || raw.enabled === false) return null;
+ if (!force && Date.now() - (this.lastRevive.get(name) || 0) < 30000) return null;
+ this.lastRevive.set(name, Date.now());
+ try { return await this.startOne(name); } catch { return null; }
+ }
+
+ async startOne(name) {
+ if (this.starting.has(name)) return this.starting.get(name);
+ let p;
+ p = this.startNow(name).finally(() => { if (this.starting.get(name) === p) this.starting.delete(name); });
+ this.starting.set(name, p);
+ return p;
+ }
+
+ async startNow(name) {
+ await this.stopOne(name);
+ this.status.set(name, { name, state: 'starting', tools: 0 });
+ this.emit('mcp', this.list());
+ let client;
+ try {
+ const conf = this.confFor(name);
+ if (!conf) throw new Error('Unknown MCP server: ' + name);
+ client = conf.url ? new HttpClient(name, conf) : new StdioClient(name, conf);
+ await client.start();
+ this.clients.set(name, client);
+ this.status.set(name, { name, state: 'ready', tools: (client.tools || []).length, transport: conf.url ? 'http' : 'stdio' });
+ this.rebuildToolMap();
+ this.emit('mcp', this.list());
+ return client;
+ } catch (err) {
+ try { client?.close(); } catch {}
+ const state = err.code === 'NEEDS_AUTH' ? 'needs_auth' : 'error';
+ this.status.set(name, { name, state, tools: 0, error: err.message });
+ this.emit('mcp', this.list());
+ throw err;
+ }
+ }
 
   async stopOne(name) {
     const client = this.clients.get(name);
@@ -224,12 +335,16 @@ export class McpManager {
     this.rebuildToolMap();
   }
 
-  async startAll() {
-    for (const [name, conf] of Object.entries(this.cfg.mcpServers || {})) {
-      if (conf.enabled === false) { this.status.set(name, { name, state: 'disabled', tools: 0 }); continue; }
-      this.startOne(name).catch((err) => this.emit('log', { level: 'error', text: 'MCP ' + name + ': ' + err.message }));
-    }
-  }
+ async startAll() {
+ // Google endpoints reset TLS when several handshakes race, so their servers go one at a time.
+ const serial = [];
+ for (const [name, conf] of Object.entries(this.cfg.mcpServers || {})) {
+ if (conf.enabled === false) { this.status.set(name, { name, state: 'disabled', tools: 0 }); continue; }
+ if (conf.google) { serial.push(this.startOne(name).catch((err) => { if (err.code !== 'NEEDS_AUTH') this.emit('log', { level: 'error', text: 'MCP ' + name + ': ' + err.message }); })); continue; }
+ this.startOne(name).catch((err) => { if (err.code !== 'NEEDS_AUTH') this.emit('log', { level: 'error', text: 'MCP ' + name + ': ' + err.message }); });
+ }
+ for (const p of serial) await p;
+ }
 
   async restartAll() {
     for (const name of this.clients.keys()) await this.stopOne(name);
@@ -246,17 +361,20 @@ export class McpManager {
     for (const [server, client] of this.clients) {
       for (const tool of client.tools || []) {
         const full = 'mcp__' + server + '__' + tool.name;
-        this.toolMap.set(full, { server, tool: tool.name });
+ this.toolMap.set(full, { server, tool: tool.name, readOnly: tool.annotations?.readOnlyHint === true });
       }
     }
   }
 
   toolDefs() {
     const defs = [];
+ for (const [name, conf] of Object.entries(this.cfg.mcpServers || {})) {
+ if (conf.enabled !== false && !this.clients.has(name)) this.ensure(name).catch(() => {});
+ }
     for (const [server, client] of this.clients) {
       for (const tool of client.tools || []) {
         const full = 'mcp__' + server + '__' + tool.name;
-        this.toolMap.set(full, { server, tool: tool.name });
+ this.toolMap.set(full, { server, tool: tool.name, readOnly: tool.annotations?.readOnlyHint === true });
         defs.push({
           type: 'function',
           function: {
@@ -272,9 +390,18 @@ export class McpManager {
 
   has(fullName) { return this.toolMap.has(fullName); }
 
+ info(fullName) {
+ const entry = this.toolMap.get(fullName);
+ return entry ? { server: entry.server, tool: entry.tool, readOnly: entry.readOnly === true } : null;
+ }
+
   async call(fullName, args) {
-    const entry = this.toolMap.get(fullName);
-    if (!entry) throw new Error('Unknown MCP tool: ' + fullName);
+ let entry = this.toolMap.get(fullName);
+ if (!entry) {
+ const server = this.nameForTool(fullName);
+ if (server) { await this.ensure(server, true); entry = this.toolMap.get(fullName); }
+ }
+ if (!entry) throw new Error('Unknown MCP tool: ' + fullName + this.toolHint(fullName));
     const client = this.clients.get(entry.server);
     if (!client) throw new Error('MCP server not running: ' + entry.server);
     const result = await client.callTool(entry.tool, args);

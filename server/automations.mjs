@@ -100,7 +100,7 @@ export function describeAutomation(a) {
   return dayText + ' at ' + a.at_time;
 }
 
-function cleanPayload(payload) {
+export function cleanPayload(payload) {
   const raw = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
   return String(raw || '(empty)').replace(/<\/?untrusted_webhook_payload[^>]*>/gi, '[tag removed]').slice(0, 20000);
 }
