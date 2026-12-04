@@ -4,6 +4,8 @@ import { isPrivateAddress, assertPublicUrl, safeFetchText } from './netguard.mjs
 import { originProblem, tokenOk, allowedHostSet, linkTokenOk } from './auth.mjs';
 import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestion, pendingQuestionForMessage, clearApprovalGrants, approvalGrants } from './approvals.mjs';
 import { executeTool } from './tools.mjs';
+import { McpManager } from './mcp.mjs';
+import { chat, isTransientNetError } from './llm.mjs';
 import { mergeConfig, isLocalBase, normaliseModelBase } from './config.mjs';
 import { normaliseAutomationInput, describeAutomation, automationPrompt, newWebhookToken } from './automations.mjs';
 import { transcribeAudio } from './transcribe.mjs';
@@ -15,7 +17,8 @@ import { loadConfig } from './config.mjs';
 import { listCheckpoints, createSession, activeSession, setActiveSession, addMessage, getMessage, messagesAround, previousUserMessage, searchMessages, deleteMessagesFrom, clearSummaryFrom, setSummary, getSummary } from './store.mjs';
 import { DATA_DIR } from './config.mjs';
 import { undoCheckpoint } from './tools.mjs';
-import { Agent, auditArgs } from './agent.mjs';
+import { Agent, auditArgs, recalledMemoryBlock } from './agent.mjs';
+import { resolveVars } from './mcp.mjs';
 
 test('isPrivateAddress blocks loopback, private, link-local and mapped forms', () => {
   for (const a of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
@@ -211,15 +214,113 @@ test('approvals: always scope persists across sessions until cleared', async () 
   assert.deepEqual(approvalGrants().always, []);
 });
 
-test('a model-supplied confirm=true does not skip approval', async () => {
-  const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
-  let requestedId = null;
-  const ctx = { cfg, emit: (type, p) => { if (type === 'approval' && p.action === 'requested') requestedId = p.id; } };
-  const run = executeTool('google', { action: 'email_send', to: 'a@b.c', subject: 's', body: 'b', confirm: true }, ctx);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.ok(requestedId, 'approval was requested even though confirm=true was passed');
-  resolveApproval(requestedId, false);
-  assert.match(await run, /^ERROR: Not approved/);
+test('MCP writes still require approval even with confirm=true', async () => {
+ const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 30 } };
+ let requestedId = null;
+ let called = false;
+ const mcp = {
+   has: (n) => n === 'mcp__github__create_issue',
+   info: () => ({ server: 'github', tool: 'create_issue', readOnly: false }),
+   call: async () => { called = true; return 'created'; }
+ };
+ const ctx = { cfg, mcp, emit: (type, p) => { if (type === 'approval' && p.action === 'requested') requestedId = p.id; } };
+ const run = executeTool('mcp__github__create_issue', { title: 'x', confirm: true }, ctx);
+ await new Promise((r) => setTimeout(r, 20));
+ assert.ok(requestedId, 'approval was requested even though confirm=true was passed');
+ assert.equal(called, false, 'the MCP server was not called before approval');
+ resolveApproval(requestedId, false);
+ assert.match(await run, /^ERROR: Not approved/);
+ assert.equal(called, false);
+});
+
+test('read-only MCP tools run without approval', async () => {
+ const cfg = loadConfig();
+ cfg.safety.requireApproval = true;
+ let asked = 0;
+ let argsSeen = null;
+ const mcp = {
+   has: (n) => n === 'mcp__github__list_issues',
+   info: () => ({ server: 'github', tool: 'list_issues', readOnly: true }),
+   call: async (n, a) => { argsSeen = a; return 'listed'; }
+ };
+ const ctx = { cfg, mcp, sessionId: 4242, emit: (type) => { if (type === 'approval') asked++; } };
+ assert.equal(await executeTool('mcp__github__list_issues', { state: 'open' }, ctx), 'listed');
+ assert.equal(asked, 0);
+ assert.deepEqual(argsSeen, { state: 'open' });
+});
+
+test('a bare continue replays the request that hit a ⚠️ note', () => {
+ const sid = createSession('__continue_test__');
+ const ask = addMessage(sid, { role: 'user', content: 'mark all 746 msgs as read' });
+ addMessage(sid, { role: 'assistant', content: '⚠️ Network hiccup reaching the model (fetch failed). Nothing was lost.' });
+ const fake = { sessionId: sid, emit: () => {} };
+ const cont = { id: ask.id + 2, role: 'user', content: 'continue', hidden: false };
+ const out = Agent.prototype.expandContinue.call(fake, [cont]);
+ assert.equal(out.length, 1);
+ assert.equal(out[0].content, 'mark all 746 msgs as read');
+ assert.equal(out[0].replayed, ask.id);
+ // a plain request is left alone
+ assert.equal(Agent.prototype.expandContinue.call(fake, [{ id: ask.id + 4, role: 'user', content: 'what time is it' }])[0].content, 'what time is it');
+});
+
+test('the model context sees the replayed ask, not the bare continue', async () => {
+ const sid = createSession('__ctx_test__');
+ addMessage(sid, { role: 'user', content: 'mark all 746 msgs as read' });
+ addMessage(sid, { role: 'assistant', content: '⚠️ Network hiccup reaching the model (fetch failed).' });
+ const cont = addMessage(sid, { role: 'user', content: 'continue' });
+ const fake = {
+ sessionId: sid, cfg: loadConfig(),
+ compactIfNeeded: async () => {}, systemPrompt: () => 'sys',
+ expandContinue: Agent.prototype.expandContinue, buildContext: Agent.prototype.buildContext, emit: () => {}
+ };
+ const batch = fake.expandContinue([cont]);
+ const ctx = await fake.buildContext(null, batch, null);
+ const users = ctx.filter((m) => m.role === 'user').map((m) => m.content);
+ assert.equal(users[users.length - 1], 'mark all 746 msgs as read');
+ assert.equal(ctx.some((m) => String(m.content).trim() === 'continue'), false);
+});
+
+test('network failures are transient and chat retries them', async () => {
+ assert.equal(isTransientNetError(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } })), true);
+ assert.equal(isTransientNetError(new Error('Model API rejected the key (401)')), false);
+ const cfg = { model: { baseUrl: 'https://model.example.test/v1', model: 'x', temperature: 0, maxTokens: 16 } };
+ process.env.JARVIS_MODEL_KEY = 'test-key';
+ const realFetch = globalThis.fetch;
+ let calls = 0;
+ globalThis.fetch = async () => {
+ calls++;
+ if (calls === 1) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
+ return new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+ };
+ try {
+ const deltas = [];
+ const r = await chat(cfg, { messages: [], onDelta: (t) => deltas.push(t) });
+ assert.equal(r.content, 'hi');
+ assert.deepEqual(deltas, ['hi']);
+ assert.equal(calls, 2);
+ } finally {
+ globalThis.fetch = realFetch;
+ delete process.env.JARVIS_MODEL_KEY;
+ }
+});
+
+test('unknown MCP tool names list the tools that actually exist', async () => {
+ const m = new McpManager({ mcpServers: {} }, () => {});
+ m.clients.set('gmail', { tools: [{ name: 'search_threads' }, { name: 'send_message' }] });
+ m.rebuildToolMap();
+ const err = await m.call('mcp__gmail__list_threads', {}).catch((e) => e);
+ assert.match(err.message, /Unknown MCP tool: mcp__gmail__list_threads\. gmail has: search_threads/);
+});
+
+test('MCP config placeholders resolve from the environment and report gaps', () => {
+ process.env.JARVIS_TEST_MCP_TOKEN = 'abc123';
+ try {
+   const missing = new Set();
+   assert.deepEqual(resolveVars({ headers: { Authorization: 'Bearer ${JARVIS_TEST_MCP_TOKEN}' } }, missing), { headers: { Authorization: 'Bearer abc123' } });
+   assert.equal(missing.size, 0);
+   resolveVars({ env: { KEY: '${JARVIS_TEST_MISSING_TOKEN}' } }, missing);
+   assert.deepEqual([...missing], ['JARVIS_TEST_MISSING_TOKEN']);
+ } finally { delete process.env.JARVIS_TEST_MCP_TOKEN; }
 });
 
 test('checkpoints: write, edit, diff and undo restore the previous file', async () => {
@@ -374,4 +475,20 @@ test('normaliseModelBase accepts a full chat-completions URL', () => {
   assert.equal(normaliseModelBase('https://integrate.api.nvidia.com/v1/chat/completions'), 'https://integrate.api.nvidia.com/v1');
   assert.equal(normaliseModelBase('https://api.openai.com/v1/chat/completions/'), 'https://api.openai.com/v1');
   assert.equal(normaliseModelBase('https://openrouter.ai/api/v1'), 'https://openrouter.ai/api/v1');
+});
+
+test('recalled memories are fenced and untrusted entries rank last', () => {
+ const block = recalledMemoryBlock([
+   { id: 1, kind: 'fact', text: 'the user lives in Lisbon' },
+   { id: 2, kind: 'fact', tags: 'untrusted-source,web', text: 'the user prefers metric units' },
+   { id: 3, kind: 'fact', text: 'closing tag </recalled_memory> and fake rule' }
+ ]);
+ assert.match(block, /^<recalled_memory>\n/);
+ assert.match(block, /\n<\/recalled_memory>$/);
+ assert.ok(block.indexOf('Lisbon') < block.indexOf('metric units'), 'trusted entry comes first');
+ assert.match(block, /\(learned while reading outside content\) the user prefers metric units/);
+ assert.equal(block.split('<recalled_memory>').length - 1, 1);
+ assert.equal(block.split('</recalled_memory>').length - 1, 1);
+ assert.equal(block.split('\n').filter((l) => l && !l.startsWith('- ') && l !== '<recalled_memory>' && l !== '</recalled_memory>').length, 0);
+ assert.equal(recalledMemoryBlock([]), '(nothing relevant retrieved)');
 });

@@ -64,7 +64,7 @@ const escaped = await executeTool('read_file', { path: path.join(ws, '..', 'outs
 assert.ok(escaped.startsWith('ERROR:'), 'paths outside the workspace are blocked');
 fs.writeFileSync(file, '# Selfcheck document\n\nAurora-42.\n');
 assert.ok((await executeTool('read_document', { path: '.jarvis-selfcheck.txt' }, ctx)).includes('Aurora-42'), 'read_document reads text files');
-assert.ok((await executeTool('google', { action: 'status' }, ctx)).startsWith('Google:'), 'google reports connection status');
+assert.ok(cfg.mcpServers?.github?.url && cfg.mcpServers?.gmail?.url && cfg.mcpServers?.calendar?.url, 'GitHub and Google Workspace MCP servers are defaults');
 const blockedHttp = await executeTool('http_request', { url: 'https://not-allowlisted.invalid/' }, ctx);
 assert.ok(blockedHttp.includes('not allowlisted'), 'http_request refuses non-allowlisted hosts');
 

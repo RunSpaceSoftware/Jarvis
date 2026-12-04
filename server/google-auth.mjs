@@ -12,7 +12,7 @@ const TOKEN_FILE = path.join(SECRETS_DIR, 'google_token.json');
 
 if (!fs.existsSync(CLIENT_FILE)) {
   console.error('Missing ' + CLIENT_FILE);
-  console.error('Create a Google Cloud OAuth client (Desktop app), download the JSON, and save it there.');
+  console.error('Create a Google Cloud OAuth client (Desktop app, enabled for an AI-powered agent), download the JSON, and save it there.');
   console.error('Then add this redirect URI in the Google Cloud console: ' + REDIRECT);
   process.exit(1);
 }

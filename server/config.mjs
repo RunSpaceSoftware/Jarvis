@@ -3,7 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const DATA_DIR = path.join(ROOT, 'data');
+// Tests set JARVIS_DATA_DIR so they never write into the live data/ folder.
+export const DATA_DIR = process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : path.join(ROOT, 'data');
 export const SECRETS_DIR = path.join(ROOT, 'secrets');
 export const CONFIG_PATH = path.join(ROOT, 'config', 'config.json');
 
@@ -35,7 +36,15 @@ const DEFAULTS = {
   },
   telegram: { enabled: true, chatId: '', updateMinutes: 3, voiceReplies: false },
   voice: { wakeWord: 'jarvis', autoSpeak: true, name: '', transcribeEngine: 'api', transcribeModel: 'gpt-4o-mini-transcribe', transcribeBaseUrl: 'https://api.openai.com/v1', localModel: 'base.en', language: 'en' },
-  mcpServers: {},
+  mcpServers: {
+  github: {
+   url: 'https://api.githubcopilot.com/mcp/',
+   headers: { Authorization: 'Bearer ${GITHUB_TOKEN}', 'X-MCP-Toolsets': 'context,repos,issues,pull_requests' },
+   enabled: true
+  },
+  gmail: { url: 'https://gmailmcp.googleapis.com/mcp/v1', google: true, enabled: true },
+  calendar: { url: 'https://calendarmcp.googleapis.com/mcp/v1', google: true, enabled: true }
+ },
   integrations: {
     browser: { path: '', headless: false, port: 9222, allowLocal: false },
     http: { allowedHosts: [] }

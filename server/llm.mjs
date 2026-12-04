@@ -38,33 +38,46 @@ function buildBody(cfg, { messages, tools, stream, temperature, maxTokens }) {
   return body;
 }
 
+// DNS blips, TLS resets and dropped response bodies are worth retrying; bad config is not.
+const NET_ERR = /fetch failed|ECONN|ETIMEDOUT|EAI_AGAIN|UND_ERR|socket|terminated|network|EPIPE|timeout/i;
+export function isTransientNetError(err) {
+ const text = String(err?.message || '') + ' ' + String(err?.cause?.code || '') + ' ' + String(err?.cause?.message || '');
+ return NET_ERR.test(text);
+}
+
+const backoff = (n) => Math.min(8000, 600 * 2 ** n) + Math.floor(Math.random() * 250);
+
 export async function chat(cfg, { messages, tools = [], onDelta, signal, temperature, maxTokens }) {
-  const key = modelKey();
-  if (!key && !isLocalBase(cfg.model.baseUrl)) {
-    throw new Error('No model API key. Put your key in secrets/model_key.txt (or set OPENAI_API_KEY) and reload.');
-  }
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    try {
-      const res = await fetch(apiBase(cfg) + '/chat/completions', {
-        method: 'POST', headers: headers(cfg), signal,
-        body: JSON.stringify(buildBody(cfg, { messages, tools, stream: true, temperature, maxTokens }))
-      });
-      if (!res.ok) {
-        const err = await readError(res);
-        if (res.status === 429 || res.status >= 500) { lastErr = err; await sleep(1500 * (attempt + 1)); continue; }
-        throw err;
-      }
-      return await parseStream(res, onDelta);
-    } catch (err) {
-      if (err.name === 'AbortError') throw err;
-      lastErr = err;
-      if (attempt < 2 && /fetch failed|ECONN|timeout|network/i.test(err.message || '')) { await sleep(1200 * (attempt + 1)); continue; }
-      throw err;
-    }
-  }
-  throw lastErr;
+ const key = modelKey();
+ if (!key && !isLocalBase(cfg.model.baseUrl)) {
+ throw new Error('No model API key. Put your key in secrets/model_key.txt (or set OPENAI_API_KEY) and reload.');
+ }
+ const tries = 5;
+ let lastErr;
+ let emitted = false;
+ for (let attempt = 0; attempt < tries; attempt++) {
+ if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+ try {
+ const res = await fetch(apiBase(cfg) + '/chat/completions', {
+ method: 'POST', headers: headers(cfg), signal,
+ body: JSON.stringify(buildBody(cfg, { messages, tools, stream: true, temperature, maxTokens }))
+ });
+ if (!res.ok) {
+ const err = await readError(res);
+ if ((res.status === 429 || res.status >= 500) && attempt < tries - 1) { lastErr = err; await sleep(backoff(attempt)); continue; }
+ throw err;
+ }
+ return await parseStream(res, (text) => { emitted = true; onDelta?.(text); });
+ } catch (err) {
+ if (err.name === 'AbortError') throw err;
+ lastErr = err;
+ if (!isTransientNetError(err) || attempt === tries - 1) break;
+ // A retry after partial output must not replay that text into the live stream.
+ if (emitted) onDelta = () => {};
+ await sleep(backoff(attempt));
+ }
+ }
+ throw lastErr;
 }
 
 async function parseStream(res, onDelta) {

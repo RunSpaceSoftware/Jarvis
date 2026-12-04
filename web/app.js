@@ -240,6 +240,9 @@ function emptyChatHtml() {
 }
 
 function renderMessages(messages) {
+  if (deltaRaf) { cancelAnimationFrame(deltaRaf); deltaRaf = 0; }
+  deltaBuf = '';
+  state.streaming = null;
   const el = $('#messages');
   state.messages = [];
   el.innerHTML = '';
@@ -279,6 +282,18 @@ function appendMessage(message, animate = true) {
   if (animate) scrollBottom();
 }
 
+let deltaBuf = '';
+let deltaRaf = 0;
+
+function flushDelta() {
+ deltaRaf = 0;
+ if (!deltaBuf) return;
+ const text = deltaBuf;
+ deltaBuf = '';
+ ensureStream().textContent += text;
+ scrollBottom();
+}
+
 function ensureStream() {
   if (state.streaming) return state.streaming;
   const el = $('#messages');
@@ -294,6 +309,8 @@ function ensureStream() {
 }
 
 function finalizeStream(content) {
+  if (deltaRaf) { cancelAnimationFrame(deltaRaf); deltaRaf = 0; }
+  deltaBuf = '';
   if (!state.streaming) return false;
   const bubble = state.streaming;
   const wrap = bubble.closest('.msg');
@@ -469,9 +486,8 @@ function handleEvent(event) {
     }
     case 'delta':
       if (event.text) {
-        const bubble = ensureStream();
-        bubble.textContent += event.text;
-        scrollBottom();
+        deltaBuf += event.text;
+        if (!deltaRaf) deltaRaf = requestAnimationFrame(flushDelta);
       }
       break;
     case 'tool_start': addToolChip(event); break;
