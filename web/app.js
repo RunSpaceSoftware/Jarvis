@@ -23,6 +23,7 @@ const state = {
   view: 'chat',
   searchSeq: 0,
   approvalHistory: [],
+  deferredApprovals: [],
   streaming: null,
   toolChips: new Map(),
   lastAssistant: '',
@@ -455,6 +456,7 @@ function handleEvent(event) {
       state.skills = event.skills || state.skills;
       state.mcp = event.mcp || state.mcp;
       state.approvals = event.approvals || [];
+      state.deferredApprovals = event.deferred || state.deferredApprovals || [];
       renderApprovals();
       renderHud();
       if (state.view === 'missions') { renderGoals(); renderReminders(); }
@@ -584,6 +586,22 @@ function handleEvent(event) {
     case 'session':
       if (!state.switching && event.id !== state.sessionId) loadBootstrap().catch(() => {});
       break;
+    case 'deferred_approval': {
+      if (event.action === 'queued') {
+        state.deferredApprovals = (state.deferredApprovals || []).filter((d) => d.id !== event.id).concat([{
+          id: event.id, requestId: event.requestId, tool: event.tool, summary: event.summary, status: 'pending'
+        }]);
+        toast('Approval needed: ' + (event.tool || 'action') + ' — Jarvis can keep working; open Inbox');
+      } else {
+        const row = (state.deferredApprovals || []).find((d) => d.id === event.id);
+        if (row) row.status = event.action;
+        if (event.action === 'done') toast('Approved action finished: ' + (event.tool || '')); 
+        if (event.action === 'error') toast('Approved action failed: ' + (event.tool || ''), true);
+      }
+      if (state.view === 'inbox') refreshInbox().catch(() => {});
+      renderApprovals();
+      break;
+    }
     case 'approval': {
       if (event.action === 'requested') {
         if (!state.approvals.some((a) => a.id === event.id)) state.approvals.push({
@@ -594,7 +612,8 @@ function handleEvent(event) {
           scope: event.scope,
           scopeLabel: event.scopeLabel,
           options: event.options || [],
-          expiresAt: event.expiresAt
+          expiresAt: event.expiresAt,
+          deferredId: event.deferredId || 0
         });
         toast((event.kind === 'question' ? 'Jarvis has a question' : 'Approval needed') + (event.tool ? ': ' + event.tool : '') + ' — open Inbox');
       } else {
@@ -609,17 +628,30 @@ function handleEvent(event) {
 
 function renderApprovals() {
   const el = $('#approvalInbox');
-  const list = state.approvals || [];
+  const list = (state.approvals || []).filter((a) => !a.deferredId);
   const badge = $('#inboxBadge');
   if (badge) {
     badge.hidden = !list.length;
     badge.textContent = String(list.length);
   }
+  const deferred = (state.deferredApprovals || []).filter((d) => d.status === 'pending' || d.status === 'approved' || d.status === 'running' || d.status === 'error');
   const count = $('#pendingCount');
-  if (count) count.textContent = String(list.length);
+  if (count) count.textContent = String(list.length + deferred.length);
+  if (badge) {
+    badge.hidden = !(list.length + deferred.length);
+    badge.textContent = String(list.length + deferred.length);
+  }
   if (!el) return;
-  if (!list.length) { el.innerHTML = '<div class="approval-empty">Nothing is waiting. Shell commands, sensitive actions and questions land here.</div>'; return; }
-  el.innerHTML = list.map((a) => {
+  const deferredHtml = deferred.map((d) => [
+    '<div class="approval deferred" data-id="' + Number(d.id) + '">',
+    '<div class="approval-head"><b>Will run after approval</b><span>' + escapeHtml(d.tool || 'action') + '</span></div>',
+    '<div class="approval-scope">' + (d.status === 'running' ? 'Running now…' : d.status === 'approved' ? 'Approved — queued to run' : d.status === 'error' ? 'Approved, but the action failed — see the audit trail' : 'Jarvis is working on other steps meanwhile') + '</div>',
+    d.summary ? '<div class="approval-body">' + escapeHtml(String(d.summary).slice(0, 4000)) + '</div>' : '',
+    d.requestId && d.status === 'pending' ? '<div class="btn-row"><button class="btn primary" type="button" data-approval="approve" data-scope="once">Once</button><button class="btn" type="button" data-approval="approve" data-scope="session">This session</button><button class="btn" type="button" data-approval="approve" data-scope="always">Always</button><button class="btn danger" type="button" data-approval="deny" data-scope="deny">Deny</button></div>' : '',
+    '</div>'
+  ].join('')).join('');
+  if (!list.length && !deferred.length) { el.innerHTML = '<div class="approval-empty">Nothing is waiting. Shell commands, sensitive actions and questions land here.</div>'; return; }
+  el.innerHTML = deferredHtml + list.map((a) => {
     const id = Number(a.id);
     const question = a.kind === 'question';
     const options = Array.isArray(a.options) ? a.options : [];
@@ -687,6 +719,7 @@ async function refreshApprovalHistory() {
 async function refreshInbox() {
   const [pending, history] = await Promise.all([api('/api/approvals'), api('/api/approvals/history?limit=150')]);
   state.approvals = pending.approvals || [];
+  state.deferredApprovals = pending.deferred || [];
   state.approvalHistory = history.history || [];
   renderApprovals();
   renderApprovalHistory();
@@ -705,11 +738,14 @@ async function answerRequest(id, answer) {
 document.addEventListener('click', async (e) => {
   const btn = e.target.closest?.('[data-approval]');
   if (btn) {
-    const id = Number(btn.closest('.approval')?.dataset.id);
+    const card = btn.closest('.approval');
+    const id = Number(card?.dataset.id);
     if (!id) return;
     btn.disabled = true;
     try {
-      await api('/api/approvals/' + id + '/' + btn.dataset.approval, {
+      const deferred = card?.classList.contains('deferred') ? state.deferredApprovals.find((d) => Number(d.id) === id) : null;
+      const targetId = deferred?.requestId || id;
+      await api('/api/approvals/' + targetId + '/' + btn.dataset.approval, {
         method: 'POST',
         body: btn.dataset.approval === 'approve' ? { scope: btn.dataset.scope || 'once' } : {}
       });

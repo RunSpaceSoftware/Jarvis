@@ -650,7 +650,7 @@ async function api(req, res, url) {
     }
   }
 
-  if (url.pathname === '/api/approvals' && method === 'GET') return sendJson(res, 200, { ok: true, approvals: listApprovals(), grants: approvalGrants() });
+  if (url.pathname === '/api/approvals' && method === 'GET') return sendJson(res, 200, { ok: true, approvals: listApprovals(), grants: approvalGrants(), deferred: agent.deferredList() });
   if (url.pathname === '/api/approvals/history' && method === 'GET') {
     const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
     return sendJson(res, 200, { ok: true, history: store.listApprovalHistory(limit) });
@@ -664,7 +664,9 @@ async function api(req, res, url) {
   if (parts[0] === 'api' && parts[1] === 'approvals' && parts[2] && (parts[3] === 'approve' || parts[3] === 'deny') && method === 'POST') {
     const body = await readJson(req).catch(() => ({}));
     const decision = parts[3] === 'deny' ? 'deny' : (['once', 'session', 'always'].includes(body.scope) ? body.scope : 'once');
-    const found = resolveApproval(Number(parts[2]), decision, 'interface');
+    const id = Number(parts[2]);
+    if (agent.resolveApprovalRequest(id, decision, 'interface')) return sendJson(res, 200, { ok: true, decision });
+    const found = resolveApproval(id, decision, 'interface');
     return found ? sendJson(res, 200, { ok: true, decision }) : sendJson(res, 404, { ok: false, error: 'No pending approval with that id' });
   }
   if (parts[0] === 'api' && parts[1] === 'approvals' && parts[2] && parts[3] === 'answer' && method === 'POST') {

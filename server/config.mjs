@@ -28,7 +28,9 @@ const DEFAULTS = {
     maxStepsPerTurn: 30,
     maxGoalRuns: 200,
     shellTimeoutSec: 120,
-    approvalTimeoutSec: 300,
+    // 0 = approvals wait until the user answers (Jarvis works on other things
+    // meanwhile). Set a positive number of seconds to auto-deny instead.
+    approvalTimeoutSec: 0,
     turnTokenBudget: 0,
     missionTokenBudget: 0,
     turnCostBudget: 0,
