@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isPrivateAddress, assertPublicUrl, safeFetchText } from './netguard.mjs';
 import { originProblem, tokenOk, allowedHostSet, linkTokenOk } from './auth.mjs';
-import { requireApproval, askUser, listApprovals, resolveApproval, answerQuestion, pendingQuestionForMessage, clearApprovalGrants, approvalGrants } from './approvals.mjs';
-import { executeTool } from './tools.mjs';
+import { requireApproval, requestApproval, askUser, listApprovals, getPending, resolveApproval, answerQuestion, pendingQuestionForMessage, clearApprovalGrants, approvalGrants } from './approvals.mjs';
+import { executeTool, isDeferredApproval } from './tools.mjs';
 import { McpManager } from './mcp.mjs';
 import { chat, isTransientNetError } from './llm.mjs';
 import { mergeConfig, isLocalBase, normaliseModelBase } from './config.mjs';
@@ -14,7 +14,7 @@ import { desktopKeySpec } from './desktop.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
-import { listCheckpoints, createSession, activeSession, setActiveSession, addMessage, getMessage, messagesAround, previousUserMessage, searchMessages, deleteMessagesFrom, clearSummaryFrom, setSummary, getSummary } from './store.mjs';
+import { listCheckpoints, createSession, activeSession, setActiveSession, addMessage, getMessage, messagesAround, previousUserMessage, searchMessages, deleteMessagesFrom, clearSummaryFrom, setSummary, getSummary, addDeferredApproval, getDeferredApproval, listDeferredApprovals, deleteDeferredApproval, updateDeferredApproval } from './store.mjs';
 import { DATA_DIR } from './config.mjs';
 import { undoCheckpoint } from './tools.mjs';
 import { Agent, auditArgs, recalledMemoryBlock } from './agent.mjs';
@@ -124,6 +124,94 @@ test('approvals: approve, deny and abort', async () => {
   ac.abort();
   await assert.rejects(c, /Not approved/);
   assert.equal(listApprovals().length, 0);
+});
+
+test('approvals: timeout 0 waits for the user instead of auto-denying', async () => {
+  const cfg = { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 0 } };
+  const req = requestApproval({ cfg, sessionId: 9090 }, 'shell', 'Run: sleep 8h', 'shell:sleep', 'Shell · sleep');
+  assert.ok(req.id > 0);
+  assert.equal(req.entry.expiresAt, 0);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.ok(listApprovals().some((a) => a.id === req.id), 'request is still pending');
+  resolveApproval(req.id, 'once');
+  await req.wait;
+  assert.equal(listApprovals().some((a) => a.id === req.id), false);
+});
+
+test('approvals: a gated tool in an agent turn returns immediately and keeps working', async () => {
+  const cfg = { safety: { requireApproval: true, approveShell: true, allowShell: true, allowedCommands: ['node'] }, agent: { approvalTimeoutSec: 0 } };
+  let seen = null;
+  const ctx = {
+    cfg,
+    toolName: 'shell',
+    toolArgs: { command: 'node --version' },
+    deferApproval: (info) => { seen = info; return { id: 42, requestId: 77 }; },
+    emit: () => {}
+  };
+  const out = await executeTool('shell', { command: 'node --version' }, ctx);
+  assert.equal(isDeferredApproval(out), true);
+  assert.equal(out.__jarvisDeferredApproval, 42);
+  assert.equal(out.approvalRequestId, 77);
+  assert.equal(seen.tool, 'shell');
+  assert.equal(seen.scope, 'shell:node');
+  assert.deepEqual(seen.args, { command: 'node --version' });
+});
+
+test('approvals: agent defers a call, then denial closes it without running', async () => {
+  const sessionId = 818181;
+  const fake = {
+    cfg: { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 0 } },
+    sessionId,
+    deferredByRequest: new Map(),
+    deferredQueue: [],
+    telegram: null,
+    emit() {},
+    snapshot() { return {}; }
+  };
+  const deferred = Agent.prototype.deferApproval.call(fake, { sessionId }, {
+    name: 'shell', tool: 'shell', summary: 'Run: npm test', scope: 'shell:npm', scopeLabel: 'Shell · npm', args: { command: 'npm test' }
+  });
+  assert.ok(deferred.id > 0);
+  assert.ok(deferred.requestId > 0);
+  const row = getDeferredApproval(deferred.id);
+  assert.equal(row.status, 'pending');
+  assert.equal(row.summary, 'Run: npm test');
+  assert.deepEqual(row.args, { command: 'npm test' });
+  assert.ok(listApprovals().some((a) => a.id === deferred.requestId));
+  const handled = Agent.prototype.resolveApprovalRequest.call(fake, deferred.requestId, 'deny', 'test');
+  assert.equal(handled, true);
+  assert.equal(getDeferredApproval(deferred.id).status, 'denied');
+  assert.equal(fake.deferredQueue.length, 0, 'a denied call is never queued to run');
+  assert.equal(listApprovals().some((a) => a.id === deferred.requestId), false);
+  deleteDeferredApproval(deferred.id);
+});
+
+test('approvals: deferred calls survive a restart and can be approved later', async () => {
+  const sessionId = 919191;
+  const row = addDeferredApproval({ sessionId, tool: 'shell', summary: 'Run: npm test', scope: 'shell:npm', scopeLabel: 'Shell · npm', args: { command: 'npm test' } });
+  const stale = addDeferredApproval({ sessionId, tool: 'shell', summary: 'Run: node -e 1', scope: 'shell:node', scopeLabel: 'Shell · node', args: { command: 'node -e 1' } });
+  updateDeferredApproval(stale.id, { status: 'running' });
+  const fake = {
+    cfg: { safety: { requireApproval: true }, agent: { approvalTimeoutSec: 0 } },
+    sessionId,
+    deferredByRequest: new Map(),
+    deferredQueue: [],
+    telegram: null,
+    emit() {},
+    snapshot() { return {}; },
+    pump: async () => {}
+  };
+  Agent.prototype.restoreDeferredApprovals.call(fake);
+  const reqId = [...fake.deferredByRequest.entries()].find(([, id]) => id === row.id)?.[0];
+  assert.ok(reqId > 0, 'a surviving request is opened again after the restart');
+  assert.equal(getPending(reqId)?.tool, 'shell');
+  assert.equal(getDeferredApproval(stale.id).status, 'error', 'a call interrupted mid-run is not left spinning');
+  const handled = Agent.prototype.resolveApprovalRequest.call(fake, reqId, 'once', 'test');
+  assert.equal(handled, true);
+  assert.equal(getDeferredApproval(row.id).status, 'approved');
+  assert.ok(fake.deferredQueue.includes(row.id), 'the approved call is queued to run');
+  deleteDeferredApproval(row.id);
+  deleteDeferredApproval(stale.id);
 });
 
 test('questions: Telegram buttons, message mapping and answer', async () => {

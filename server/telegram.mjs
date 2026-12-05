@@ -140,7 +140,7 @@ export class Telegram {
         });
         const data = await res.json();
         if (!data.ok) throw new Error(data.description || 'getUpdates failed');
-        if (this.state !== 'polling') { this.state = 'polling'; this.error = ''; this.emit(); }
+        if (this.state !== 'polling') { this.state = 'polling'; this.error = ''; this.emit(); this.agent.announceApprovals?.(); }
         for (const update of data.result || []) {
           this.offset = Math.max(this.offset, update.update_id);
           store.kvSet('tg_offset', this.offset);
@@ -220,7 +220,8 @@ export class Telegram {
     const decision = text.match(/^\/(approve|deny)\s+(\d+)$/i);
     if (decision) {
       const yes = decision[1].toLowerCase() === 'approve';
-      const found = resolveApproval(Number(decision[2]), yes ? 'once' : 'deny', 'telegram');
+      const id = Number(decision[2]);
+      const found = this.agent.resolveApprovalRequest(id, yes ? 'once' : 'deny', 'telegram') || resolveApproval(id, yes ? 'once' : 'deny', 'telegram');
       await this.send(found ? (yes ? '✅ Approved #' : '🚫 Denied #') + decision[2] : 'No pending approval #' + decision[2], chatId);
       return;
     }
@@ -287,7 +288,7 @@ export class Telegram {
       const request = getPending(Number(match[1]));
       if (!request || request.token !== match[2]) { await this.answerCallback(query.id, 'Already handled'); return; }
       const decision = match[3];
-      const found = resolveApproval(request.id, decision, 'telegram');
+      const found = this.agent.resolveApprovalRequest(request.id, decision, 'telegram') || resolveApproval(request.id, decision, 'telegram');
       await this.answerCallback(query.id, found ? (decision === 'deny' ? 'Denied' : 'Approved ' + decision) : 'Already handled');
       return;
     }

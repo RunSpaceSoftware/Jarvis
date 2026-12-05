@@ -15,7 +15,8 @@
     "autonomyIntervalSec": 180,
     "maxStepsPerTurn": 30,
     "maxGoalRuns": 200,
-    "shellTimeoutSec": 120
+    "shellTimeoutSec": 120,
+    "approvalTimeoutSec": 0
   },
   "telegram": {
     "enabled": true,

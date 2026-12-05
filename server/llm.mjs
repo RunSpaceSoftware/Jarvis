@@ -47,7 +47,7 @@ export function isTransientNetError(err) {
 
 const backoff = (n) => Math.min(8000, 600 * 2 ** n) + Math.floor(Math.random() * 250);
 
-export async function chat(cfg, { messages, tools = [], onDelta, signal, temperature, maxTokens }) {
+export async function chat(cfg, { messages, tools = [], onDelta, onLog, signal, temperature, maxTokens }) {
  const key = modelKey();
  if (!key && !isLocalBase(cfg.model.baseUrl)) {
  throw new Error('No model API key. Put your key in secrets/model_key.txt (or set OPENAI_API_KEY) and reload.');
@@ -64,7 +64,7 @@ export async function chat(cfg, { messages, tools = [], onDelta, signal, tempera
  });
  if (!res.ok) {
  const err = await readError(res);
- if ((res.status === 429 || res.status >= 500) && attempt < tries - 1) { lastErr = err; await sleep(backoff(attempt)); continue; }
+ if ((res.status === 429 || res.status >= 500) && attempt < tries - 1) { const ms = backoff(attempt); lastErr = err; try { onLog?.('Model API returned HTTP ' + res.status + ' — retrying in ' + Math.round(ms / 1000) + 's (' + (attempt + 1) + '/' + tries + ')'); } catch {} await sleep(ms); continue; }
  throw err;
  }
  return await parseStream(res, (text) => { emitted = true; onDelta?.(text); });
@@ -74,7 +74,9 @@ export async function chat(cfg, { messages, tools = [], onDelta, signal, tempera
  if (!isTransientNetError(err) || attempt === tries - 1) break;
  // A retry after partial output must not replay that text into the live stream.
  if (emitted) onDelta = () => {};
- await sleep(backoff(attempt));
+ const ms = backoff(attempt);
+ try { onLog?.('Model connection dropped (' + String(err?.message || err).slice(0, 80) + ') — retrying in ' + Math.round(ms / 1000) + 's (' + (attempt + 1) + '/' + tries + ')'); } catch {}
+ await sleep(ms);
  }
  }
  throw lastErr;

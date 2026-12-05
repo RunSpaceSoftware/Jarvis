@@ -23,9 +23,13 @@ CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at INTEGER, actor TEXT, session_id INTEGER, goal_id INTEGER, action TEXT, target TEXT, status TEXT, detail TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS spend (id INTEGER PRIMARY KEY, at INTEGER, session_id INTEGER, goal_id INTEGER, turn_id INTEGER, model TEXT, prompt_tokens INTEGER, completion_tokens INTEGER, total_tokens INTEGER, cost REAL, note TEXT);
 CREATE TABLE IF NOT EXISTS checkpoints (id INTEGER PRIMARY KEY, at INTEGER, session_id INTEGER, goal_id INTEGER, turn_id INTEGER, path TEXT, rel TEXT, tool TEXT, before TEXT, after TEXT, created INTEGER DEFAULT 0, undone INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS deferred_approvals (id INTEGER PRIMARY KEY, session_id INTEGER, tool TEXT, summary TEXT DEFAULT '', scope TEXT DEFAULT '', scope_label TEXT DEFAULT '', args TEXT, status TEXT DEFAULT 'pending', result TEXT DEFAULT '', created_at INTEGER, updated_at INTEGER);
 `);
   try { db.exec('ALTER TABLE messages ADD COLUMN hidden INTEGER DEFAULT 0'); } catch {}
   try { db.exec('ALTER TABLE messages ADD COLUMN attachments TEXT'); } catch {}
+  try { db.exec("ALTER TABLE deferred_approvals ADD COLUMN summary TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE deferred_approvals ADD COLUMN scope TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE deferred_approvals ADD COLUMN scope_label TEXT DEFAULT ''"); } catch {}
   db.exec('CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_automations_due ON automations(enabled, next_run);');
@@ -354,6 +358,36 @@ export function addCheckpoint(entry = {}) {
     .run(now(), entry.sessionId ?? null, entry.goalId ?? null, entry.turnId ?? null, String(entry.path || ''), String(entry.rel || ''),
       String(entry.tool || 'write_file'), String(entry.before ?? ''), String(entry.after ?? ''), entry.created ? 1 : 0);
   return Number(info.lastInsertRowid);
+}
+function deferredRow(r) {
+  if (!r) return null;
+  return { ...r, args: P(r.args) || {} };
+}
+export function addDeferredApproval({ sessionId = null, tool, summary = '', scope = '', scopeLabel = '', args }) {
+  const t = now();
+  const info = db.prepare('INSERT INTO deferred_approvals(session_id, tool, summary, scope, scope_label, args, status, result, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run(sessionId, String(tool), String(summary || '').slice(0, 4000), String(scope || ''), String(scopeLabel || ''), J(args || {}), 'pending', '', t, t);
+  return getDeferredApproval(Number(info.lastInsertRowid));
+}
+export function getDeferredApproval(id) {
+  return deferredRow(db.prepare('SELECT * FROM deferred_approvals WHERE id = ?').get(Number(id)));
+}
+export function listDeferredApprovals(sessionId, statuses = ['pending', 'approved', 'running']) {
+  const list = Array.isArray(statuses) && statuses.length ? statuses : ['pending', 'approved', 'running'];
+  const marks = list.map(() => '?').join(',');
+  return db.prepare('SELECT * FROM deferred_approvals WHERE session_id = ? AND status IN (' + marks + ') ORDER BY id ASC')
+    .all(sessionId, ...list).map(deferredRow);
+}
+export function updateDeferredApproval(id, patch = {}) {
+  const row = getDeferredApproval(id);
+  if (!row) return null;
+  const next = { ...row, ...patch, updated_at: now() };
+  db.prepare('UPDATE deferred_approvals SET status = ?, result = ?, updated_at = ? WHERE id = ?')
+    .run(String(next.status || 'pending'), String(next.result ?? ''), next.updated_at, Number(id));
+  return getDeferredApproval(id);
+}
+export function deleteDeferredApproval(id) {
+  db.prepare('DELETE FROM deferred_approvals WHERE id = ?').run(Number(id));
 }
 export function listCheckpoints(limit = 50) {
   return db.prepare('SELECT id, at, session_id, goal_id, turn_id, rel, path, tool, created, undone, length(before) AS before_bytes, length(after) AS after_bytes FROM checkpoints ORDER BY id DESC LIMIT ?')

@@ -396,12 +396,31 @@ export const TOOL_DEFS = [
   { type: 'function', function: { name: 'send_telegram_file', description: 'Send a workspace image or document to the paired Telegram chat. Use only when the user asks. JPEG, PNG and WebP images up to 10 MB are sent as photos; other files are sent as documents up to 50 MB.', parameters: { type: 'object', properties: { path: pathProp, caption: { type: 'string', description: 'Optional caption, up to 1024 characters' } }, required: ['path'] } } }
 ];
 
-// Runs the in-code approval flow for a risky call. Returns true when the user approved it
-// (the model's own confirm flag is never trusted), false when approvals are switched off.
+// Marker returned by a gated tool when the user has not approved it yet. The
+// agent loop turns this into a pending inbox item and keeps the turn moving.
+export function isDeferredApproval(value) {
+  return Boolean(value && typeof value === 'object' && value.__jarvisDeferredApproval);
+}
+
+// Runs the in-code approval flow for a risky call. In an agent turn the call is
+// deferred: a pending request is created and the tool returns immediately so the
+// model can do other work. Direct callers (tests, selfcheck) still block.
 async function gate(ctx, tool, summary, scope = '', scopeLabel = '') {
-  if (ctx.cfg?.safety?.requireApproval === false) return false;
+  if (ctx.preApproved) return null;
+  if (ctx.cfg?.safety?.requireApproval === false) return null;
+  if (ctx.deferApproval) {
+    const pending = ctx.deferApproval({
+      tool, summary,
+      scope: scope || tool,
+      scopeLabel: scopeLabel || tool,
+      name: ctx.toolName,
+      args: ctx.toolArgs
+    });
+    if (pending?.id) return { __jarvisDeferredApproval: pending.id, approvalRequestId: pending.requestId || 0 };
+    return null;
+  }
   await requireApproval(ctx, tool, summary, scope || tool, scopeLabel || tool);
-  return true;
+  return null;
 }
 
 const MAX_CHECKPOINT_BYTES = 2_000_000;
@@ -465,7 +484,8 @@ export async function executeTool(name, args, ctx) {
       if (info.readOnly !== true && MCP_WRITE_RE.test(String(info.tool || name))) {
         const body = JSON.stringify(args || {}).slice(0, 600);
         const label = (info.server || 'mcp') + ' · ' + (info.tool || name);
-        await gate(ctx, 'mcp · ' + label, 'Run ' + label + '\n\n' + body, 'mcp:' + (info.server || '') + ':' + (info.tool || name), 'MCP · ' + (info.server || name));
+        const waiting = await gate(ctx, 'mcp · ' + label, 'Run ' + label + '\n\n' + body, 'mcp:' + (info.server || '') + ':' + (info.tool || name), 'MCP · ' + (info.server || name));
+        if (waiting) return waiting;
       }
       const out = await ctx.mcp.call(name, args || {});
       return truncate(out);
@@ -480,7 +500,10 @@ export async function executeTool(name, args, ctx) {
         if (!allowed.includes(name)) {
           throw new Error('Command "' + name + '" is not allowed. Allowed: ' + (allowed.join(', ') || '(none — add commands in Settings)'));
         }
-        if (cfg.safety.approveShell) await requireApproval(ctx, 'shell', 'Run: ' + String(args.command).slice(0, 800), 'shell:' + name, 'Shell · ' + name);
+        if (cfg.safety.approveShell) {
+          const waiting = await gate(ctx, 'shell', 'Run: ' + String(args.command).slice(0, 800), 'shell:' + name, 'Shell · ' + name);
+          if (waiting) return waiting;
+        }
         const timeout = Math.min(900, Number(args.timeoutSec) || cfg.agent.shellTimeoutSec || 120);
         const r = await runShell(argv, timeout, ctx.signal, cfg);
         const parts = [];
@@ -709,7 +732,8 @@ export async function executeTool(name, args, ctx) {
       case 'desktop': {
         if (process.platform !== 'win32') throw new Error('Desktop control is Windows-only');
         const action = String(args?.action || 'screenshot');
-        await gate(ctx, 'desktop · ' + action, 'Allow screen capture and keyboard/mouse control?\nAction: ' + action + (args?.window ? '\nWindow: ' + String(args.window).slice(0, 120) : '') + '\n\nThis can operate any visible window, not just the game.', 'desktop:control', 'Desktop · screen and input');
+        const waiting = await gate(ctx, 'desktop · ' + action, 'Allow screen capture and keyboard/mouse control?\nAction: ' + action + (args?.window ? '\nWindow: ' + String(args.window).slice(0, 120) : '') + '\n\nThis can operate any visible window, not just the game.', 'desktop:control', 'Desktop · screen and input');
+        if (waiting) return waiting;
         return truncate(await desktopTool(args, cfg));
       }
       case 'read_document': {
@@ -732,7 +756,8 @@ export async function executeTool(name, args, ctx) {
           const body = args.body == null ? '' : (typeof args.body === 'string' ? args.body : JSON.stringify(args.body));
           let host = '';
           try { host = new URL(String(args.url || '')).host; } catch {}
-          await gate(ctx, 'http_request · ' + method, method + ' ' + String(args.url || '') + (body ? '\n\n' + body.slice(0, 800) : ''), 'http:' + (host || method), 'HTTP · ' + (host || method));
+          const waiting = await gate(ctx, 'http_request · ' + method, method + ' ' + String(args.url || '') + (body ? '\n\n' + body.slice(0, 800) : ''), 'http:' + (host || method), 'HTTP · ' + (host || method));
+          if (waiting) return waiting;
         }
         return truncate(await httpTool(args, cfg));
       }
