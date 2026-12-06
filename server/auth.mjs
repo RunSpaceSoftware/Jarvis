@@ -90,7 +90,7 @@ export function originProblem(req, url, hosts) {
       const type = String(req.headers['content-type'] || '');
       const binaryUpload = (url.pathname === '/api/transcribe' && /^(audio\/|application\/octet-stream\b)/i.test(type)) ||
         (url.pathname === '/api/restore' && /^application\/octet-stream\b/i.test(type)) ||
-        (url.pathname === '/api/upload' && /^(application\/(octet-stream|pdf|vnd\.ms-excel|x-msexcel|vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|csv)\b|image\/|text\/csv\b)/i.test(type));
+        (url.pathname === '/api/upload' && /^(application\/(octet-stream|pdf|vnd\.ms-excel|x-msexcel|vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|csv)\b|image\/|video\/|text\/csv\b)/i.test(type));
       if (!binaryUpload) return { status: 415, error: 'Content-Type must be application/json' };
     }
   }

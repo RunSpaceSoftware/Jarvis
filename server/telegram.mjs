@@ -12,17 +12,20 @@ const api = (method) => 'https://api.telegram.org/bot' + telegramToken() + '/' +
 const MAX_DOWNLOAD = 20 * 1024 * 1024;
 const MAX_UPLOAD = 50 * 1024 * 1024;
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
-const ATTACHMENT_EXT = new Set([...IMAGE_EXT, '.pdf', '.docx', '.xlsx', '.xlsm', '.pptx', '.txt', '.md', '.markdown', '.csv', '.json', '.log', '.xml', '.html', '.htm', '.yaml', '.yml']);
-const MIME_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12', '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', '.txt': 'text/plain', '.md': 'text/markdown', '.markdown': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json', '.log': 'text/plain', '.xml': 'application/xml', '.html': 'text/html', '.htm': 'text/html', '.yaml': 'text/yaml', '.yml': 'text/yaml' };
+const VIDEO_EXT = new Set(['.mp4', '.m4v', '.mov', '.webm']);
+const ATTACHMENT_EXT = new Set([...IMAGE_EXT, ...VIDEO_EXT, '.pdf', '.docx', '.xlsx', '.xlsm', '.pptx', '.txt', '.md', '.markdown', '.csv', '.json', '.log', '.xml', '.html', '.htm', '.yaml', '.yml']);
+const MIME_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.pdf': 'application/pdf', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.xlsm': 'application/vnd.ms-excel.sheet.macroEnabled.12', '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', '.txt': 'text/plain', '.md': 'text/markdown', '.markdown': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json', '.log': 'text/plain', '.xml': 'application/xml', '.html': 'text/html', '.htm': 'text/html', '.yaml': 'text/yaml', '.yml': 'text/yaml' };
 const EXT_BY_MIME = Object.fromEntries(Object.entries(MIME_TYPES).map(([ext, mime]) => [mime, ext]));
 EXT_BY_MIME['image/jpeg'] = '.jpg';
+EXT_BY_MIME['video/quicktime'] = '.mov';
+EXT_BY_MIME['video/mp4'] = '.mp4';
 
 export function safeAttachmentName(name, mime, fallbackExt = '') {
   const leaf = path.posix.basename(String(name || '').replace(/\\/g, '/')).trim();
   const originalExt = path.posix.extname(leaf);
   const rawExt = originalExt.toLowerCase();
   const ext = rawExt || EXT_BY_MIME[String(mime || '').toLowerCase()] || String(fallbackExt || '').toLowerCase();
-  if (!ATTACHMENT_EXT.has(ext)) throw new Error('Unsupported attachment type. Send PDF, DOCX, XLSX, PPTX, CSV, text or an image.');
+  if (!ATTACHMENT_EXT.has(ext)) throw new Error('Unsupported attachment type. Send PDF, DOCX, XLSX, PPTX, CSV, text, an image or a video.');
   const base = path.posix.basename(leaf, originalExt).replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+/, '').slice(0, 80) || 'file';
   return base + ext;
 }
@@ -167,7 +170,7 @@ export class Telegram {
     const chatId = String(msg.chat?.id || '');
     const text = (msg.text || '').trim();
     const voiceNote = msg.voice;
-    const hasMedia = Boolean(msg.photo?.length || msg.document || voiceNote);
+    const hasMedia = Boolean(msg.photo?.length || msg.document || msg.video || msg.video_note || voiceNote);
     if (!chatId || (!text && !hasMedia)) return;
     if (msg.from?.is_bot) return;
     const isPrivate = !msg.chat?.type || msg.chat.type === 'private';
@@ -377,7 +380,8 @@ export class Telegram {
   async handleAttachment(msg, chatId) {
     const photo = msg.photo?.at(-1);
     const doc = msg.document;
-    const item = doc || photo;
+    const clip = msg.video || msg.video_note;
+    const item = doc || photo || clip;
     if (!item?.file_id) return;
     if (Number(item.file_size || 0) > MAX_DOWNLOAD) {
       await this.send('That file is too large for Telegram bots (max 20 MB).', chatId);
@@ -388,7 +392,7 @@ export class Telegram {
       const info = await infoRes.json();
       if (!info.ok || !info.result?.file_path) throw new Error(info.description || 'getFile failed');
       const filePath = info.result.file_path;
-      const name = safeAttachmentName(doc?.file_name || filePath, doc?.mime_type, path.posix.extname(filePath) || (photo ? '.jpg' : ''));
+      const name = safeAttachmentName(doc?.file_name || clip?.file_name || filePath, doc?.mime_type || clip?.mime_type, path.posix.extname(filePath) || (photo ? '.jpg' : clip ? '.mp4' : ''));
       const ws = ensureWorkspace(this.cfg);
       const dir = path.join(ws, 'telegram-inbox');
       fs.mkdirSync(dir, { recursive: true });
@@ -400,14 +404,16 @@ export class Telegram {
       if (buffer.length > MAX_DOWNLOAD) throw new Error('File is larger than 20 MB');
       fs.writeFileSync(target, buffer, { mode: 0o600 });
       const rel = path.relative(ws, target).split(path.sep).join('/');
-      const isImage = IMAGE_EXT.has(path.extname(name).toLowerCase());
+      const ext = path.extname(name).toLowerCase();
+      const isImage = IMAGE_EXT.has(ext);
+      const isVideo = VIDEO_EXT.has(ext);
       const caption = String(msg.caption || '').trim().slice(0, 2000);
       const prompt = [
         'Telegram attachment saved in the workspace.',
         'Path: ' + rel,
-        'Kind: ' + (isImage ? 'image' : 'document'),
+        'Kind: ' + (isImage ? 'image' : isVideo ? 'video' : 'document'),
         caption ? 'Caption: ' + caption : '',
-        isImage ? 'Use see_image on this path.' : 'Use read_document on this path.',
+        isImage ? 'Use see_image on this path.' : isVideo ? 'Use see_video on this path.' : 'Use read_document on this path.',
         'Reply to the user in Telegram with what you find or any answer they asked for.'
       ].filter(Boolean).join('\n');
       await this.send('📎 Received ' + rel + '. Looking at it now.', chatId);

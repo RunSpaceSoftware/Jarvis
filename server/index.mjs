@@ -36,6 +36,11 @@ const MIME = {
 };
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD_BYTES = 60 * 1024 * 1024;
+const VIDEO_UPLOAD_TYPES = {
+  '.mp4': ['video/mp4'], '.m4v': ['video/mp4', 'video/x-m4v'],
+  '.mov': ['video/quicktime'], '.webm': ['video/webm']
+};
 const UPLOAD_TYPES = {
   '.pdf': ['application/pdf'],
   '.png': ['image/png'],
@@ -43,13 +48,15 @@ const UPLOAD_TYPES = {
   '.webp': ['image/webp'], '.gif': ['image/gif'],
   '.csv': ['text/csv', 'application/csv', 'text/plain', 'application/vnd.ms-excel'],
   '.xls': ['application/vnd.ms-excel', 'application/x-msexcel'],
-  '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']
+  '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ...VIDEO_UPLOAD_TYPES
 };
+const uploadLimit = (name) => (VIDEO_UPLOAD_TYPES[path.extname(name).toLowerCase()] ? MAX_VIDEO_UPLOAD_BYTES : MAX_UPLOAD_BYTES);
 
 function uploadMime(name, declared) {
   const ext = path.extname(name).toLowerCase();
   const allowed = UPLOAD_TYPES[ext];
-  if (!allowed) throw new Error('Only PDF, image, CSV and Excel files can be attached');
+  if (!allowed) throw new Error('Only PDF, image, CSV, Excel and video files can be attached');
   if (declared && declared !== 'application/octet-stream' && !allowed.includes(declared)) throw new Error('File content does not match its extension');
   return allowed[0];
 }
@@ -357,7 +364,8 @@ async function api(req, res, url) {
     let mime;
     try { mime = uploadMime(name, declared); } catch (err) { return sendJson(res, 415, { ok: false, error: err.message }); }
     let buffer;
-    try { buffer = await readBuffer(req, MAX_UPLOAD_BYTES); } catch (err) { return sendJson(res, 413, { ok: false, error: err.message }); }
+    const limit = uploadLimit(name);
+    try { buffer = await readBuffer(req, limit); } catch (err) { return sendJson(res, 413, { ok: false, error: 'File is larger than ' + Math.round(limit / (1024 * 1024)) + ' MB' }); }
     if (!buffer.length) return sendJson(res, 400, { ok: false, error: 'File is empty' });
     const root = ensureWorkspace(cfg);
     const dir = path.join(root, 'uploads');

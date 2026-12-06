@@ -1938,6 +1938,8 @@ async function setSpeak(on) {
 }
 
 const MAX_UPLOAD = 25 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD = 60 * 1024 * 1024;
+const VIDEO_EXT = /\.(mp4|m4v|mov|webm)$/i;
 const MAX_FILES = 8;
 
 function fileSize(bytes) {
@@ -1971,7 +1973,8 @@ async function addFiles(fileList) {
   try {
     for (const file of files) {
       try {
-        if (file.size > MAX_UPLOAD) throw new Error(file.name + ' is larger than 25 MB');
+        const limit = VIDEO_EXT.test(file.name) ? MAX_VIDEO_UPLOAD : MAX_UPLOAD;
+        if (file.size > limit) throw new Error(file.name + ' is larger than ' + Math.round(limit / (1024 * 1024)) + ' MB');
         const type = file.type || 'application/octet-stream';
         const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'Content-Type': type }, body: file });
         const data = await res.json().catch(() => ({}));
