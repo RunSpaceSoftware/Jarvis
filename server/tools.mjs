@@ -8,7 +8,7 @@ import * as store from './store.mjs';
 import { getSkill, listSkills } from './skills.mjs';
 
 // Tool output that comes from outside the machine: such turns can create untrusted memories.
-export const UNTRUSTED_TOOLS = new Set(['web_fetch', 'web_search', 'browser', 'desktop', 'read_document', 'see_image', 'http_request']);
+export const UNTRUSTED_TOOLS = new Set(['web_fetch', 'web_search', 'browser', 'desktop', 'read_document', 'see_image', 'see_video', 'http_request']);
 
 
 
@@ -18,7 +18,7 @@ export function parseTags(raw) {
 import { browserTool } from './browser.mjs';
 import { desktopTool } from './desktop.mjs';
 import { readDocument } from './docs.mjs';
-import { seeImage } from './vision.mjs';
+import { seeImage, seeVideo } from './vision.mjs';
 import { gitTool } from './git.mjs';
 import { httpTool } from './http.mjs';
 import { normaliseAutomationInput, newWebhookToken, describeAutomation } from './automations.mjs';
@@ -389,6 +389,7 @@ export const TOOL_DEFS = [
   { type: 'function', function: { name: 'desktop', description: 'Control the Windows screen, keyboard and mouse for native games and apps. Actions: screenshot, windows, focus, click, drag, key, look, scroll, close. Screenshot returns a workspace path; inspect it with see_image. Start the game in windowed or borderless mode. Synthetic input may not work in elevated windows or games with anti-cheat; approval is required once per session.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['screenshot', 'windows', 'focus', 'click', 'drag', 'key', 'look', 'scroll', 'close'] }, window: { type: 'string', description: 'For focus: part of the window title or process name, e.g. Minecraft or Skyrim' }, x: { type: 'number', description: 'For click/drag: x coordinate in the screenshot' }, y: { type: 'number', description: 'For click/drag: y coordinate in the screenshot' }, x2: { type: 'number', description: 'For drag: end x coordinate' }, y2: { type: 'number', description: 'For drag: end y coordinate' }, button: { type: 'string', enum: ['left', 'right'], description: 'For click' }, hold: { type: 'number', description: 'For click/key: hold duration in ms (0-10000)' }, double: { type: 'boolean', description: 'For click: double-click' }, key: { type: 'string', description: 'For key: W/A/S/D, arrows, F1-F12, Shift, Control, Alt, Enter, Space, Escape, Tab or Backspace' }, repeat: { type: 'number', description: 'For key: repeat count (1-20)' }, dx: { type: 'number', description: 'For look: relative horizontal mouse movement' }, dy: { type: 'number', description: 'For look: relative vertical mouse movement' }, amount: { type: 'number', description: 'For scroll: wheel notches, negative scrolls down' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'read_document', description: 'Extract text from a workspace document: PDF, DOCX, XLS/XLSX, PPTX, CSV, Markdown, HTML, JSON or plain text. Scanned PDFs may need OCR.', parameters: { type: 'object', properties: { path: pathProp }, required: ['path'] } } },
   { type: 'function', function: { name: 'see_image', description: 'Analyze a workspace image with the configured vision model. Use for screenshots, photos, charts, and reading visible text.', parameters: { type: 'object', properties: { path: pathProp, prompt: { type: 'string', description: 'What to look for' } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'see_video', description: 'Analyze a workspace video with the configured model: what is seen, plus a transcript of what is said or heard. MP4, M4V, MOV or WebM, up to 2 minutes. Pass start and duration in seconds to analyze a section of a longer clip.', parameters: { type: 'object', properties: { path: pathProp, prompt: { type: 'string', description: 'What to look for' }, start: { type: 'number', description: 'Seconds into the video to start from' }, duration: { type: 'number', description: 'Seconds to analyze, max 120' }, audio: { type: 'boolean', description: 'Transcribe the audio track as well (default true)' } }, required: ['path'] } } },
   { type: 'function', function: { name: 'git', description: 'Read-only Git inspection in the workspace: status, diff, log, show. Does not commit or push.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['status', 'diff', 'log', 'show'] }, path: { type: 'string', description: 'Optional path for diff' }, staged: { type: 'boolean' }, max: { type: 'number' }, ref: { type: 'string', description: 'For show, default HEAD' } }, required: ['action'] } } },
   { type: 'function', function: { name: 'http_request', description: 'Send an allowlisted HTTP request for APIs and webhooks. The hostname must be listed in integrations.http.allowedHosts. Use auth="name" to read a bearer token from secrets/http_name.txt.', parameters: { type: 'object', properties: { method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] }, url: { type: 'string' }, headers: { type: 'object' }, body: { description: 'String or JSON object' }, auth: { type: 'string', description: 'Secret name for a Bearer token' }, timeoutSec: { type: 'number' } }, required: ['url'] } } },
   { type: 'function', function: { name: 'ask_user', description: 'Ask the user a blocking question. It appears in the interface and the paired Telegram chat; the call waits until they answer. Use options for clear choices, or leave them out for a free-text answer. Use this when a required decision or missing detail truly blocks progress.', parameters: { type: 'object', properties: { question: { type: 'string', description: 'The question to ask' }, options: { type: 'array', items: { type: 'string' }, maxItems: 4, description: 'Optional 2-4 short choices' } }, required: ['question'] } } },
@@ -746,6 +747,11 @@ export async function executeTool(name, args, ctx) {
         const abs = resolveSafe(args.path, cfg);
         if (!fs.existsSync(abs)) throw new Error('File not found: ' + args.path);
         return truncate(await seeImage(abs, args.prompt, cfg, ctx.signal));
+      }
+      case 'see_video': {
+        const abs = resolveSafe(args.path, cfg);
+        if (!fs.existsSync(abs)) throw new Error('File not found: ' + args.path);
+        return truncate(await seeVideo(abs, args.prompt, cfg, ctx.signal, { start: args.start, duration: args.duration, audio: args.audio }));
       }
       case 'git': {
         return truncate(await gitTool(args, cfg));

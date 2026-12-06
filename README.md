@@ -41,7 +41,7 @@ Default model is `gpt-4o-mini` at `https://api.openai.com/v1`. Any OpenAI-compat
 
 ### Attachments, search and edits
 
-- **Attach** a PDF, image, CSV or Excel file with the paperclip or drag it onto the chat. Files are capped at 25 MB and saved under `workspace/uploads/`; the message carries the paths, and Jarvis uses `read_document` or `see_image` when it needs the contents.
+- **Attach** a PDF, image, CSV, Excel or video file with the paperclip or drag it onto the chat. Files are capped at 25 MB (videos at 60 MB) and saved under `workspace/uploads/`; the message carries the paths, and Jarvis uses `read_document`, `see_image` or `see_video` when it needs the contents.
 - **Search** every thread from the magnifier in the top bar (or **Ctrl/Cmd+K**). Results show the thread, speaker and a snippet; selecting one switches threads and scrolls to that message, even when it is older than the loaded window.
 - **Edit** one of your messages inline; saving removes that message and every later one, then resends the edited text. **Regenerate** on a Jarvis reply reruns the preceding prompt after removing that reply and everything after it. Both actions are refused while a turn is running.
 - **Inbox** in the rail is the durable home for approvals and questions. Pending requests stay there until you decide, with a count badge; resolved decisions are listed from the audit trail and survive a reload. Telegram still receives the same requests.
@@ -83,7 +83,7 @@ Use **Automation** to run a prompt at an interval, at a local time, on chosen we
 
 Commands: `/pair <code>`, `/status`, `/goals`, `/goal <text>`, `/reminders`, `/pause`, `/resume`, `/stop`, `/approvals`, `/approve <id>`, `/deny <id>`, `/new`, `/help`. Approval messages offer **Once**, **This session**, **Always** and **Deny**; `/approve <id>` means once. Question messages have option buttons or accept a reply to that message.
 
-You can send images, documents and voice notes to the bot. Images and documents up to 20 MB are saved under `telegram-inbox/` in the configured workspace; images go to `see_image`, and PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Voice notes are transcribed with the Voice settings, the transcript is sent back for confirmation, then handled as a normal message. Unsupported types are refused with a reply.
+You can send images, videos, documents and voice notes to the bot. Files up to 20 MB are saved under `telegram-inbox/` in the configured workspace; images go to `see_image`, videos to `see_video`, and PDF, DOCX, XLSX, PPTX, CSV and text files go to `read_document`. Voice notes are transcribed with the Voice settings, the transcript is sent back for confirmation, then handled as a normal message. Unsupported types are refused with a reply.
 
 Jarvis can send a workspace file back with `send_telegram_file`. JPEG, PNG and WebP images up to 10 MB are sent as photos; other files, or larger images, are sent as documents up to 50 MB. It only does this when you ask.
 
@@ -125,6 +125,7 @@ Speech is recorded with the browser microphone and sent to the selected speech-t
 | `desktop` | Windows screen capture and keyboard/mouse control for native games |
 | `read_document` | Extract text from PDF, DOCX, XLS/XLSX, PPTX, CSV and text files (legacy `.xls` needs `pip install xlrd`) |
 | `see_image` | Analyze screenshots and photos with the configured vision model |
+| `see_video` | Analyze video clips (MP4, M4V, MOV, WebM; up to 2 minutes), including a transcript of the audio track |
 | `git` | Read-only status, diff, log and show |
 | `http_request` | Allowlisted HTTP calls and outbound webhooks |
 | `ask_user` | Ask a blocking question in the HUD and Telegram; options or free text |
@@ -158,7 +159,7 @@ Both servers ship in the default `mcpServers` config, so there is nothing else t
 
 Use `http_request` for outbound calls. For a bearer token, save it as `secrets/http_<name>.txt` and call with `auth: "<name>"`; the secret is never returned to the model.
 
-**Documents and images.** `read_document` handles DOCX, XLSX, PPTX, CSV, Markdown, HTML and text directly. PDF text extraction uses the built-in fallback; install `pypdf` for better results: `pip install pypdf`. `see_image` sends the image to your configured model, so use a vision-capable model for screenshots and photos.
+**Documents, images and video.** `read_document` handles DOCX, XLSX, PPTX, CSV, Markdown, HTML and text directly. PDF text extraction uses the built-in fallback; install `pypdf` for better results: `pip install pypdf`. `see_image` sends the image to your configured model, so use a vision-capable model for screenshots and photos. `see_video` sends the clip as inline video to a model that accepts video input (Nemotron 3.5 Super VL does) and separately transcribes the audio track with your Voice transcription settings, so Jarvis can report what is said as well as what is shown. It handles MP4, M4V, MOV and WebM up to 60 MB and 2 minutes, and `start` / `duration` in seconds analyze a section of a longer clip; `audio: false` skips transcription. Clipping, MOV/WebM conversion and audio extraction use `ffmpeg` and `ffprobe` on PATH; without them, plain MP4 still works but audio is not transcribed. A clip with no speech, or one whose transcription fails, is still described visually, with a short `[Audio: …]` note at the end.
 
 ## 7. MCP servers
 

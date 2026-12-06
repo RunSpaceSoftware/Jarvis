@@ -80,6 +80,7 @@ assert.equal(tg.voiceDue(60000), false, 'voice notes wait for the update interva
 assert.equal(tg.voiceDue(60 * 60000), true, 'voice notes become due after the update interval');
 assert.equal(safeAttachmentName('../../report.PDF', 'application/pdf'), 'report.pdf', 'attachment names are sanitized');
 assert.equal(safeAttachmentName('', 'image/jpeg', '.jpg'), 'file.jpg', 'photo fallback names work');
+assert.equal(safeAttachmentName('', 'video/mp4'), 'file.mp4', 'video attachments are accepted');
 assert.throws(() => safeAttachmentName('run.exe', 'application/octet-stream'), /Unsupported attachment/, 'unsafe attachments are refused');
 assert.equal(parseCompletion('{"choices":[{"message":{"content":"ok"}}]}').choices[0].message.content, 'ok', 'plain completion JSON parses');
 assert.equal(parseCompletion('{"choices":[{"message":{"content":"ok"}}]}data: [DONE]\n\n').choices[0].message.content, 'ok', 'proxy JSON with SSE trailer parses');

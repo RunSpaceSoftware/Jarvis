@@ -14,7 +14,7 @@ import { desktopKeySpec } from './desktop.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.mjs';
-import { listCheckpoints, createSession, activeSession, setActiveSession, addMessage, getMessage, messagesAround, previousUserMessage, searchMessages, deleteMessagesFrom, clearSummaryFrom, setSummary, getSummary, addDeferredApproval, getDeferredApproval, listDeferredApprovals, deleteDeferredApproval, updateDeferredApproval } from './store.mjs';
+import { listCheckpoints, createSession, activeSession, setActiveSession, addMessage, listMessages, getMessage, messagesAround, previousUserMessage, searchMessages, deleteMessagesFrom, clearSummaryFrom, setSummary, getSummary, addDeferredApproval, getDeferredApproval, listDeferredApprovals, deleteDeferredApproval, updateDeferredApproval } from './store.mjs';
 import { DATA_DIR } from './config.mjs';
 import { undoCheckpoint } from './tools.mjs';
 import { Agent, auditArgs, recalledMemoryBlock } from './agent.mjs';
@@ -183,6 +183,9 @@ test('approvals: agent defers a call, then denial closes it without running', as
   assert.equal(getDeferredApproval(deferred.id).status, 'denied');
   assert.equal(fake.deferredQueue.length, 0, 'a denied call is never queued to run');
   assert.equal(listApprovals().some((a) => a.id === deferred.requestId), false);
+  const tail = listMessages(sessionId, 5);
+  assert.ok(tail.some((m) => m.role === 'user' && m.hidden && /DEFERRED APPROVAL DENIED/.test(m.content)), 'the next turn is told the call never ran');
+  assert.ok(tail.some((m) => m.role === 'assistant' && !m.hidden && /Denied/.test(m.content)), 'the denial is visible in the chat');
   deleteDeferredApproval(deferred.id);
 });
 
